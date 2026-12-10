@@ -29,4 +29,4 @@ if [[ "$skip_model" -eq 0 && ! -f models/model.gguf ]]; then
     "$python" download_model.py
 fi
 
-"$python" -m unittest test_local_tools test_embedded -v
+"$python" -m unittest test_local_tools test_embedded test_bedrock -v
