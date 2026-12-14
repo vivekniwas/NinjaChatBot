@@ -30,7 +30,7 @@ class RankingOutlook(str, Enum):
     EXCEPTIONAL = 'Exceptional'
     VERY_GOOD = 'Very Good'
     GOOD = 'Good'
-    BAD = 'Bad'
+    POOR = 'Poor'
 
 
 class ComparisonCriteria(str, Enum):

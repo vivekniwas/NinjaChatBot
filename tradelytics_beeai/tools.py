@@ -14,6 +14,8 @@ from typing import Any
 from uuid import uuid4
 from pydantic import BaseModel
 from schemas import *
+from athena_client import run_query
+from math import isfinite
 
 
 def data(value):
@@ -27,23 +29,230 @@ def encode(value):
     return json.dumps(data(value), allow_nan=False)
 
 
+# --- Athena tables used for reference data ---
+APPROVED_PRODUCTS_TABLE = 'ninja_trader_approved_products_list'
+RANKING_TABLE = 'ninja_trader_instrument_ranking'
+RANKING_LABEL_VIEW = 'ninja_trader_instrument_ranking_final'
+
+# Star columns for each ranking type.
+# Qualitative has one column for all objectives.
+# Fundamental and Technical have one column per objective.
+RANKING_STAR_COLUMNS = {
+    RankingType.QUALITATIVE: ('newsstars',),
+    RankingType.FUNDAMENTAL: ('fundgrowthstars', 'fundbalancedstars', 'fundvaluestars', 'fundqualitystars'),
+    RankingType.TECHNICAL: ('techgrowthstars', 'techbalancedstars', 'techvaluestars', 'techqualitystars'),
+}
+OUTLOOK_DESCRIPTION = 'Label derived from the star rating: 5 = Exceptional, 4 = Very Good, 3 = Good, below 3 = Poor.'
+
+# Odd sector names in the data, mapped to a standard sector.
+# The mapping is based on each stock's industry.
+SECTOR_NORMALIZATION = {
+    'Technology': 'Information Technology',
+    'Consumer Electronics': 'Information Technology',
+    'Education': 'Consumer Discretionary',
+    'Educational Services': 'Consumer Discretionary',
+    'Logistics & Transportation': 'Industrials',
+    'Transportation': 'Industrials',
+    'Telecommunications': 'Communication Services',
+}
+EXCLUDED_SECTORS = {'Market'}  # ETFs and stocks with no real sector
+SECTOR_ALIASES = {
+    'Information Technology': ['Technology', 'Tech', 'IT'],
+    'Health Care': ['Healthcare'],
+    'Financials': ['Financial', 'Finance', 'Financial Services'],
+    'Consumer Discretionary': ['Consumer Cyclical'],
+    'Consumer Staples': ['Consumer Defensive'],
+    'Communication Services': ['Communications', 'Telecom'],
+    'Industrials': ['Industrial'],
+    'Materials': ['Basic Materials'],
+    'Utilities': ['Utility'],
+}
+
+
+COMPONENTS_TABLE = 'ninja_trader_fcf_components'
+RAW_FACTS_TABLE = 'sec_companyfacts_iceberg'
+DICTIONARY_TABLE = 'ninja_trader_fcf_component_dictionary'
+
+# How period_class values map to XBRL period types.
+# Blank values are ignored.
+PERIOD_CLASS_TYPES = {
+    'point_in_time': 'Instant',
+    'forduration': 'Duration',
+    'cumulative': 'Duration',
+}
+
+
+def split_tag(qualified: str) -> tuple[str | None, str]:
+    """Split 'us-gaap:NetIncomeLoss' into ('us-gaap', 'netincomeloss').
+    Tag names are stored in lower case."""
+    taxonomy, _, tag = qualified.strip().rpartition(':')
+    if not tag:
+        raise ValueError(f'Invalid tag name: {qualified!r}')
+    return (taxonomy.casefold() or None), tag.casefold()
+
+
+def most_common(counts: dict) -> list:
+    """Return the keys, most frequent first."""
+    return [k for k, _ in sorted(counts.items(), key=lambda kv: (-kv[1], str(kv[0])))]
+
+
+def finite_or_none(value):
+    return value if value is None or isfinite(value) else None
+
+
+def sector_id(name: str) -> str:
+    return re.sub(r'[^A-Z0-9]+', '_', name.upper()).strip('_')
+
+
 class AthenaRepository:
     """Production integration seam. Implement using read-only Athena queries and a
     separately authorized Iceberg registry writer. Never interpolate untrusted SQL.
     Use Glue catalog metadata, Athena execution parameters and bounded polling.
     """
     def sectors(self):
-        raise NotImplementedError('TODO: fetch canonical sectors and aliases')
+        rows = run_query(f'SELECT DISTINCT sector FROM {APPROVED_PRODUCTS_TABLE} WHERE producttype = ?', ['Stock'])
+        raw = {(r['sector'] or '').strip() for r in rows} - {''}
+        missing = sorted({t for t in SECTOR_NORMALIZATION.values() if t not in raw})
+        if missing:
+            raise ValueError(f'Sector normalization targets not found in {APPROVED_PRODUCTS_TABLE}: {missing}')
+        names = sorted({SECTOR_NORMALIZATION.get(s, s) for s in raw} - EXCLUDED_SECTORS)
+        result = []
+        for name in names:
+            strays = sorted(s for s in raw if SECTOR_NORMALIZATION.get(s) == name)
+            aliases = [a for a in dict.fromkeys(SECTOR_ALIASES.get(name, []) + strays) if a != name]
+            result.append(SectorDefinition(SectorId=sector_id(name), SectorName=name, Aliases=aliases))
+        return result
     def metrics(self):
         raise NotImplementedError('TODO: fetch published and pending metric registry entries')
     def rankings(self):
-        raise NotImplementedError('TODO: fetch ranking scales, columns and outlooks')
+        columns = [c for cols in RANKING_STAR_COLUMNS.values() for c in cols]
+        scale = run_query('SELECT ' + ', '.join(f'MIN({c}) AS min_{c}, MAX({c}) AS max_{c}' for c in columns)
+                          + f' FROM {RANKING_TABLE}')[0]
+        labels = {r['label'] for r in run_query(
+            f'SELECT DISTINCT label FROM (SELECT qualitativerank AS label FROM {RANKING_LABEL_VIEW}'
+            f' UNION ALL SELECT technicalrank FROM {RANKING_LABEL_VIEW}'
+            f' UNION ALL SELECT fundamentalrank FROM {RANKING_LABEL_VIEW}) WHERE label IS NOT NULL')}
+        unknown = sorted(labels - {o.value for o in RankingOutlook})
+        if unknown:
+            raise ValueError(f'Unexpected ranking labels in {RANKING_LABEL_VIEW}: {unknown}')
+        outlooks = [o for o in RankingOutlook if o.value in labels]
+        result = []
+        for ranking, cols in RANKING_STAR_COLUMNS.items():
+            lows = [scale[f'min_{c}'] for c in cols if scale[f'min_{c}'] is not None]
+            highs = [scale[f'max_{c}'] for c in cols if scale[f'max_{c}'] is not None]
+            if not lows:
+                raise ValueError(f'No {ranking.value} star ratings in {RANKING_TABLE}')
+            low, high = min(lows), max(highs)
+            scope = 'Same for every rebalancing objective.' if len(cols) == 1 else 'Depends on the rebalancing objective.'
+            result.append(RankingDefinition(Ranking=ranking, ColumnName=ranking.value + 'Rank', MinimumRank=float(low),
+                                            MaximumRank=float(high), HigherRankIsBetter=True,
+                                            Description=f'{ranking.value} star rating from {low} to {high}; higher is better. {scope}'))
+            result.append(RankingDefinition(Ranking=ranking, ColumnName=ranking.value + 'Outlook',
+                                            SupportedOutlooks=outlooks, Description=OUTLOOK_DESCRIPTION))
+        return result
     def tags(self):
-        raise NotImplementedError('TODO: fetch searchable XBRL taxonomy metadata')
+        # Period type and unit counts per tag, from the cleaned components.
+        stats = run_query(
+            f'SELECT componentname, period_class, currency, COUNT(*) AS n FROM {COMPONENTS_TABLE}'
+            f' WHERE componentname IS NOT NULL GROUP BY componentname, period_class, currency',
+            max_rows=500_000)
+        periods, units = {}, {}
+        for r in stats:
+            tag = r['componentname'].casefold()
+            ptype = PERIOD_CLASS_TYPES.get((r['period_class'] or '').strip())
+            if ptype:
+                periods.setdefault(tag, {}).setdefault(ptype, 0)
+                periods[tag][ptype] += r['n']
+            unit = (r['currency'] or '').strip().casefold()
+            if unit:
+                units.setdefault(tag, {}).setdefault(unit, 0)
+                units[tag][unit] += r['n']
+        # Taxonomy (namespace) for each component tag, from the raw facts.
+        namespaces = run_query(
+            f'SELECT DISTINCT namespace, tag FROM {RAW_FACTS_TABLE}'
+            f' WHERE tag IN (SELECT DISTINCT componentname FROM {COMPONENTS_TABLE})',
+            max_rows=500_000)
+        # Descriptions from the dictionary notes. One tag can have several notes.
+        notes = {}
+        for r in run_query(f"SELECT componentname, notes FROM {DICTIONARY_TABLE}"
+                           f" WHERE componentname IS NOT NULL AND notes IS NOT NULL AND TRIM(notes) <> ''"):
+            notes.setdefault(r['componentname'].casefold(), []).append(r['notes'].strip())
+        result = []
+        for r in sorted(namespaces, key=lambda r: (r['namespace'], r['tag'])):
+            tag = r['tag'].casefold()
+            allowed_periods = most_common(periods.get(tag, {}))
+            allowed_units = most_common(units.get(tag, {}))
+            result.append(dict(
+                Taxonomy=r['namespace'].casefold(), TagName=tag,
+                TagDescription='; '.join(dict.fromkeys(notes.get(tag, []))),
+                FinancialStatement=None,  # not stored in the data
+                PeriodType=allowed_periods[0] if allowed_periods else None,
+                ExpectedUnit=allowed_units[0] if allowed_units else None,
+                AllowedPeriodTypes=allowed_periods, AllowedUnits=allowed_units))
+        return result
     def coverage(self, request):
-        raise NotImplementedError('TODO: count distinct eligible instruments and quarters by tag')
+        # Counts use approved stocks and the latest N calendar quarters, by period end date.
+        # The current quarter counts as one of the N.
+        # Rows whose period ends after the filing date are skipped (forecasts and typos).
+        # The components table has no taxonomy column, so only the tag name is matched.
+        wanted = {}
+        for name in request.QualifiedTagNames:
+            wanted.setdefault(split_tag(name)[1], []).append(name)
+        quarters = int(request.NumberOfQuarters)  # validated int, safe to place in SQL
+        tag_marks = ', '.join('?' for _ in wanted)
+        months_back = 3 * (quarters - 1)
+        rows = run_query(
+            f'WITH s AS (SELECT DISTINCT symbol FROM {APPROVED_PRODUCTS_TABLE} WHERE producttype = ?)'
+            f' SELECT c.componentname, COUNT(DISTINCT c.symbol) AS instruments,'
+            f" COUNT(DISTINCT date_trunc('quarter', TRY_CAST(c.endperiod AS date))) AS quarters"
+            f' FROM {COMPONENTS_TABLE} c JOIN s ON s.symbol = c.symbol'
+            f' WHERE c.componentname IN ({tag_marks})'
+            f" AND TRY_CAST(c.endperiod AS date) >= date_trunc('quarter', date_add('month', -{months_back}, current_date))"
+            f' AND TRY_CAST(c.endperiod AS date) <= TRY_CAST(c.filedate AS date)'
+            f' GROUP BY c.componentname',
+            ['Stock', *wanted])
+        total = run_query(f'SELECT COUNT(DISTINCT symbol) AS n FROM {APPROVED_PRODUCTS_TABLE} WHERE producttype = ?',
+                          ['Stock'])[0]['n']
+        found = {r['componentname'].casefold(): r for r in rows}
+        result = []
+        for name in request.QualifiedTagNames:
+            r = found.get(split_tag(name)[1], {})
+            result.append(XBRLTagCoverageResult(QualifiedTagName=name, InstrumentsWithTag=r.get('instruments', 0),
+                                                TotalEligibleInstruments=total, QuartersAvailable=r.get('quarters', 0)))
+        return result
     def facts(self, tags, instruments, quarters):
-        raise NotImplementedError('TODO: return bounded as-of financial fact samples')
+        # One row per symbol, tag, period end date and period class: the latest filing.
+        # Only the latest N period end dates per symbol and tag are returned.
+        # Rows with a missing end date, or a period ending after the filing date, are skipped.
+        # These are forecasts or typos in the filing.
+        tag_names = list(dict.fromkeys(split_tag(t)[1] for t in tags))
+        symbols = list(dict.fromkeys(s.strip().upper() for s in instruments if s.strip()))
+        if not tag_names or not symbols:
+            return {'Facts': [], 'Notice': 'No tags or instruments given.'}
+        quarters = int(quarters)  # validated by the tool (1-40), safe to place in SQL
+        rows = run_query(
+            'SELECT symbol, componentname, fiscal_year, fiscal_quarter, periodtype, period_class, startperiod,'
+            ' endperiod, componentvalue, quarterlyvalue, currency, filedate, accn FROM ('
+            ' SELECT *, DENSE_RANK() OVER (PARTITION BY symbol, componentname'
+            ' ORDER BY end_date DESC) AS quarter_rank FROM ('
+            ' SELECT symbol, componentname, fiscal_year, fiscal_quarter, periodtype, period_class, startperiod,'
+            ' endperiod, componentvalue, quarterlyvalue, currency, filedate, accn,'
+            ' TRY_CAST(endperiod AS date) AS end_date,'
+            ' ROW_NUMBER() OVER (PARTITION BY symbol, componentname, endperiod, period_class'
+            ' ORDER BY filedate DESC, accn DESC) AS filing_rank'
+            f' FROM {COMPONENTS_TABLE}'
+            f" WHERE componentname IN ({', '.join('?' for _ in tag_names)})"
+            f" AND UPPER(symbol) IN ({', '.join('?' for _ in symbols)})"
+            ' AND TRY_CAST(endperiod AS date) <= TRY_CAST(filedate AS date)'
+            ' ) WHERE filing_rank = 1'
+            f' ) WHERE quarter_rank <= {quarters}'
+            ' ORDER BY symbol, componentname, endperiod DESC, period_class',
+            [*tag_names, *symbols])
+        for r in rows:
+            r['componentvalue'] = finite_or_none(r['componentvalue'])
+            r['quarterlyvalue'] = finite_or_none(r['quarterlyvalue'])
+        return {'Facts': rows, 'Source': COMPONENTS_TABLE, 'QuartersPerTag': quarters,
+                'Notice': 'Latest filing per symbol, tag, fiscal quarter and period class.'}
     def search(self, query, request):
         raise NotImplementedError('TODO: translate compiled query to Athena dialect, bind values, execute and map rows')
     def save(self, finding):
@@ -139,15 +348,26 @@ def GetInstrumentRankingSchema() -> str:
 
 def SearchXBRLTags(request: XBRLTagSearchInput) -> str:
     """Find candidate taxonomy concepts; demo uses simple token matching."""
-    words = set(re.findall(r'[a-z]+', request.FinancialConcept.lower()))
-    rows = [t for t in repository().tags() if t['Taxonomy'] == request.Taxonomy and (request.StatementType is None or t['FinancialStatement'] == request.StatementType.value)]
+    words = list(dict.fromkeys(w for w in re.findall(r'[a-z]+', request.FinancialConcept.lower()) if w not in SEARCH_STOPWORDS))
+    phrase = ''.join(words)
+    taxonomy = request.Taxonomy.casefold()
+    # Real tags have no statement type, so they are kept when a statement type is asked for.
+    rows = [t for t in repository().tags() if t['Taxonomy'].casefold() == taxonomy and (request.StatementType is None or t['FinancialStatement'] in (None, request.StatementType.value))]
     def score(t):
-        return len(words & set(re.findall(r'[a-z]+', t['TagDescription'].lower())))
-    return encode([t for t in sorted(rows,key=score,reverse=True) if score(t)>0][:request.Limit])
+        name = t['TagName'].lower()
+        description = set(re.findall(r'[a-z]+', (t['TagDescription'] or '').lower()))
+        found = sum(1 for w in words if w in name or w in description)  # words found anywhere
+        has_phrase = len(words) > 1 and phrase in name                    # e.g. 'netincome' in 'netincomeloss'
+        in_description = sum(1 for w in words if w in description)
+        return found, has_phrase, in_description
+    scored = [(score(t), t) for t in rows]
+    ranked = sorted((st for st in scored if st[0][0] > 0),
+                    key=lambda st: (-st[0][0], -st[0][1], -st[0][2], len(st[1]['TagName'])))
+    return encode([t for _, t in ranked][:request.Limit])
 
 def GetXBRLTagDefinition(Taxonomy: str, TagName: str) -> str:
     """Return exact taxonomy metadata, or null if absent."""
-    return encode(next((t for t in repository().tags() if t['Taxonomy']==Taxonomy and t['TagName']==TagName), None))
+    return encode(next((t for t in repository().tags() if t['Taxonomy'].casefold()==Taxonomy.casefold() and t['TagName'].casefold()==TagName.casefold()), None))
 
 def GetXBRLTagCoverage(request: XBRLTagCoverageInput) -> str:
     """Return instrument and quarter coverage statistics."""
@@ -160,11 +380,23 @@ def GetXBRLFactsSample(QualifiedTagNames: list[str], Instruments: list[str], Num
     return encode(repository().facts(QualifiedTagNames, Instruments, NumberOfQuarters))
 
 
+# Short words that would match almost every tag name.
+SEARCH_STOPWORDS = {'a', 'an', 'and', 'or', 'the', 'of', 'to', 'in', 'for', 'from', 'by', 'on', 'at', 'with', 'per'}
+
+
+def allowed_period_types(known: dict) -> list:
+    return known.get('AllowedPeriodTypes') or [known['PeriodType']]
+
+
+def allowed_units(known: dict) -> list:
+    return [u.casefold() for u in (known.get('AllowedUnits') or [known['ExpectedUnit']]) if u]
+
+
 def validate_metric(finding: XBRLFinding) -> MetricDefinitionValidationResult:
     """Structural and taxonomy validation only; no claim of accounting correctness."""
     errors = []
     names = {c.VariableName for c in finding.CalculationComponents}
-    tags = {(t['Taxonomy'], t['TagName']):t for t in repository().tags()}
+    tags = {(t['Taxonomy'].casefold(), t['TagName'].casefold()):t for t in repository().tags()}
     try:
         tree = ast.parse(finding.CalculationLogic.Formula, mode='eval')
         allowed = (ast.Expression, ast.BinOp, ast.UnaryOp, ast.Add, ast.Sub, ast.Mult, ast.Div, ast.UAdd, ast.USub, ast.Name, ast.Load, ast.Constant)
@@ -178,10 +410,10 @@ def validate_metric(finding: XBRLFinding) -> MetricDefinitionValidationResult:
         errors.append(str(e))
     for c in finding.CalculationComponents:
         for t in c.AlternativeTags:
-            known = tags.get((t.Taxonomy,t.TagName))
+            known = tags.get((t.Taxonomy.casefold(),t.TagName.casefold()))
             if not known:
                 errors.append(f'Unknown tag {t.QualifiedTagName}')
-            elif known['PeriodType'] != t.PeriodType.value or t.PeriodType != c.TimePeriodRequirement.PeriodType or known['ExpectedUnit'] != t.ExpectedUnit:
+            elif t.PeriodType.value not in allowed_period_types(known) or t.PeriodType != c.TimePeriodRequirement.PeriodType or t.ExpectedUnit.casefold() not in allowed_units(known):
                 errors.append(f'Period type or unit mismatch: {t.QualifiedTagName}')
         if not c.TimePeriodRequirement.AsOfFilingDateOnly:
             errors.append('As-of filing-date enforcement is required')
