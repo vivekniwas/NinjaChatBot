@@ -16,6 +16,10 @@ from pydantic import BaseModel
 from schemas import *
 from athena_client import run_query
 from math import isfinite
+import logging
+from metric_catalog import METRIC_CATALOG, METRICS_TABLE
+
+log = logging.getLogger(__name__)
 
 
 def data(value):
@@ -123,7 +127,18 @@ class AthenaRepository:
             result.append(SectorDefinition(SectorId=sector_id(name), SectorName=name, Aliases=aliases))
         return result
     def metrics(self):
-        raise NotImplementedError('TODO: fetch published and pending metric registry entries')
+        in_table = {r['metric'] for r in run_query(f'SELECT DISTINCT metric FROM {METRICS_TABLE} WHERE metric IS NOT NULL')}
+        result = []
+        for definition in METRIC_CATALOG:
+            if definition.ColumnName in in_table:
+                result.append(definition)
+            else:  # no data for this metric
+                result.append(definition.model_copy(update={'Availability': MetricAvailability.DISABLED}))
+        unknown = sorted(in_table - {d.ColumnName for d in METRIC_CATALOG})
+        if unknown:
+            log.warning('Metrics in %s but not in metric_catalog.py (left out): %s', METRICS_TABLE, unknown)
+        # Pending metrics from the registry are added once the registry table is agreed.
+        return result
     def rankings(self):
         columns = [c for cols in RANKING_STAR_COLUMNS.values() for c in cols]
         scale = run_query('SELECT ' + ', '.join(f'MIN({c}) AS min_{c}, MAX({c}) AS max_{c}' for c in columns)
