@@ -28,7 +28,9 @@ if 'session_id' not in st.session_state:
     st.session_state.response=None
     st.session_state.events=[]
 with st.form('inquiry_form'):
-    text=st.text_area('Instrument inquiry',height=180,placeholder='Find semiconductor instruments with Exceptional Fundamental outlook and ROE greater than 20%.')
+    example=('Find semiconductor instruments with Exceptional Fundamental outlook and ROE greater than 20%.' if os.getenv('TRADELYTICS_DEMO')=='1'
+             else 'Find Information Technology stocks with Exceptional Fundamental outlook and revenue growth above 20%.')
+    text=st.text_area('Instrument inquiry',height=180,placeholder=example)
     show_results=st.checkbox('Show tool results in diagnostic trace (may contain sensitive data)',value=False)
     submitted=st.form_submit_button('Submit inquiry')
 if submitted:

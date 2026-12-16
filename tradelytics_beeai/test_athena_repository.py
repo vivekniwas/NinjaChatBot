@@ -17,7 +17,7 @@ def fake_query(sector_rows=None, scale=None, labels=None):
             return [{'sector': s} for s in sector_rows]
         if 'MIN(' in sql:
             return [scale]
-        if 'DISTINCT label' in sql:
+        if 'AS label' in sql:
             return [{'label': l} for l in labels]
         raise AssertionError(f'unexpected SQL: {sql}')
     run.calls = calls
@@ -25,7 +25,7 @@ def fake_query(sector_rows=None, scale=None, labels=None):
 
 
 def full_scale(low=1, high=5):
-    cols = [c for cs in tools.RANKING_STAR_COLUMNS.values() for c in cs]
+    cols = list(tools.PORTFOLIO_STAR_COLUMNS.values())
     return {**{f'min_{c}': low for c in cols}, **{f'max_{c}': high for c in cols}}
 
 
@@ -50,20 +50,21 @@ def test_sectors_fail_if_normalization_target_missing(monkeypatch):
         tools.AthenaRepository().sectors()
 
 
-def test_rankings_scale_and_outlooks(monkeypatch):
+def test_rankings_fundamental_only(monkeypatch):
     scale = full_scale()
-    scale['min_newsstars'] = 2  # Qualitative uses only newsstars
-    monkeypatch.setattr(tools, 'run_query', fake_query(scale=scale, labels=['Good', 'Poor', 'Exceptional', 'Very Good']))
+    scale['min_fundgrowthstars'] = 2
+    run = fake_query(scale=scale, labels=['Good', 'Poor', 'Exceptional', 'Very Good'])
+    monkeypatch.setattr(tools, 'run_query', run)
     result = tools.AthenaRepository().rankings()
-    assert len(result) == 6
-    by_col = {r.ColumnName: r for r in result}
-    assert (by_col['QualitativeRank'].MinimumRank, by_col['QualitativeRank'].MaximumRank) == (2.0, 5.0)
-    assert (by_col['TechnicalRank'].MinimumRank, by_col['TechnicalRank'].MaximumRank) == (1.0, 5.0)
-    assert by_col['FundamentalRank'].HigherRankIsBetter is True
-    assert by_col['TechnicalOutlook'].SupportedOutlooks == [RankingOutlook.EXCEPTIONAL, RankingOutlook.VERY_GOOD,
-                                                            RankingOutlook.GOOD, RankingOutlook.POOR]
-    assert by_col['TechnicalOutlook'].MinimumRank is None
-    assert {r.Ranking for r in result} == set(RankingType)
+    assert [r.ColumnName for r in result] == ['FundamentalRank', 'FundamentalOutlook']
+    assert {r.Ranking for r in result} == {RankingType.FUNDAMENTAL}
+    rank, outlook = result
+    assert (rank.MinimumRank, rank.MaximumRank, rank.HigherRankIsBetter) == (1.0, 5.0, True)
+    assert outlook.SupportedOutlooks == [RankingOutlook.EXCEPTIONAL, RankingOutlook.VERY_GOOD,
+                                         RankingOutlook.GOOD, RankingOutlook.POOR]
+    assert outlook.MinimumRank is None
+    assert 'newsstars' not in run.calls[0][0] and 'techbalancedstars' not in run.calls[0][0]
+    assert 'fundamentalrank' in run.calls[1][0]
 
 
 def test_rankings_reject_unknown_label(monkeypatch):
@@ -74,11 +75,12 @@ def test_rankings_reject_unknown_label(monkeypatch):
 
 def test_rankings_fail_on_empty_table(monkeypatch):
     monkeypatch.setattr(tools, 'run_query', fake_query(scale=full_scale(None, None), labels=['Good']))
-    with pytest.raises(ValueError, match='No Qualitative star ratings'):
+    with pytest.raises(ValueError, match='No Fundamental star ratings'):
         tools.AthenaRepository().rankings()
 
 
 def test_tool_functions_encode_json(monkeypatch):
     monkeypatch.setattr(tools, 'run_query', fake_query(sector_rows=STANDARD, scale=full_scale(), labels=['Good']))
     assert '"SectorName": "Energy"' in tools.GetAvailableSectors()
-    assert '"ColumnName": "TechnicalRank"' in tools.GetRankingDefinitions()
+    assert '"ColumnName": "FundamentalRank"' in tools.GetRankingDefinitions()
+    assert 'TechnicalRank' not in tools.GetRankingDefinitions()
