@@ -6,6 +6,7 @@ Configuration (environment variables only; never hard-code these in the repo):
     ATHENA_WORKGROUP   Athena workgroup, default 'primary'
     ATHENA_OUTPUT      S3 URI for query results, e.g. s3://bucket/prefix/
                        (optional if the workgroup already defines a result location)
+    ATHENA_ALLOW_WRITES  set to 1 to allow run_insert(); writes are off otherwise
 
 Safety:
     - Only SELECT / WITH statements are accepted.
@@ -13,12 +14,15 @@ Safety:
       never formatted into the SQL text.
     - Polling is bounded by a timeout; a timed-out query is cancelled.
     - Results larger than max_rows raise instead of being silently truncated.
+    - run_insert() is the only write: one INSERT INTO a named table, and only when
+      ATHENA_ALLOW_WRITES=1 is set.
 """
 from __future__ import annotations
 
 import logging
 import math
 import os
+import re
 import time
 from functools import lru_cache
 from typing import Any, Sequence
@@ -110,6 +114,27 @@ def run_query(
     rows = _fetch(client, query_id, max_rows)
     log.info('Athena query %s returned %d rows in %.1fs', query_id, len(rows), time.monotonic() - started)
     return rows
+
+
+def run_insert(sql: str, table: str, *, timeout_seconds: float = 120.0) -> None:
+    """Run one INSERT INTO <table> statement. Off unless ATHENA_ALLOW_WRITES=1."""
+    if os.getenv('ATHENA_ALLOW_WRITES') != '1':
+        raise PermissionError('Writing to Athena is switched off (set ATHENA_ALLOW_WRITES=1 to allow it).')
+    if not re.fullmatch(r'[a-z_][a-z0-9_]*', table) or not sql.startswith(f'INSERT INTO {table} ('):
+        raise ValueError(f'Only INSERT INTO {table} is allowed')
+    cfg = _config()
+    client = _client()
+    request: dict[str, Any] = {
+        'QueryString': sql,
+        'QueryExecutionContext': {'Database': cfg['database']},
+        'WorkGroup': cfg['workgroup'],
+    }
+    if cfg['output']:
+        request['ResultConfiguration'] = {'OutputLocation': cfg['output']}
+    started = time.monotonic()
+    query_id = client.start_query_execution(**request)['QueryExecutionId']
+    _wait(client, query_id, started, timeout_seconds)
+    log.info('Athena insert %s into %s finished in %.1fs', query_id, table, time.monotonic() - started)
 
 
 def _wait(client, query_id: str, started: float, timeout_seconds: float) -> None:

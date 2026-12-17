@@ -55,9 +55,19 @@ def test_only_working_capital_is_disabled():
     assert disabled == {'WorkingCapital', 'WorkingCapital_YoY_Growth'}
 
 
+def fake_athena(in_table, pending_rows=()):
+    def run(sql, params=(), **k):
+        if 'DISTINCT metric' in sql:
+            return [{'metric': m} for m in in_table]
+        if tools.DICTIONARY_TABLE in sql:
+            return list(pending_rows)
+        raise AssertionError(f'unexpected SQL: {sql}')
+    return run
+
+
 def test_metrics_follows_the_table(monkeypatch, caplog):
     in_table = (TABLE_METRICS - {'Inventory'}) | {'BrandNewMetric'}
-    monkeypatch.setattr(tools, 'run_query', lambda sql, params=(), **k: [{'metric': m} for m in in_table])
+    monkeypatch.setattr(tools, 'run_query', fake_athena(in_table))
     with caplog.at_level(logging.WARNING):
         result = tools.AthenaRepository().metrics()
     by = {d.ColumnName: d for d in result}
@@ -70,7 +80,24 @@ def test_metrics_follows_the_table(monkeypatch, caplog):
 
 
 def test_get_available_metrics_tool(monkeypatch):
-    monkeypatch.setattr(tools, 'run_query', lambda sql, params=(), **k: [{'metric': m} for m in TABLE_METRICS])
+    monkeypatch.setattr(tools, 'run_query', fake_athena(TABLE_METRICS))
     monkeypatch.setattr(tools, 'repository', lambda: tools.AthenaRepository())
     out = json.loads(tools.GetAvailableMetrics())
     assert len(out) == 49 and {'MetricId', 'MetricName', 'Description', 'ColumnName', 'Unit'} <= set(out[0])
+
+
+def test_metrics_lists_pending_definitions(monkeypatch, caplog):
+    good = json.dumps({'MetricName': 'Interest Coverage', 'Description': 'EBIT over interest', 'Formula': 'ebit / interest',
+                       'Unit': 'Ratio', 'Aliases': ['ICR'], 'FindingId': 'f1'})
+    rows = [{'metric_group_code': 'INTERESTCOVERAGE__EBIT', 'notes': 'x ' + tools.PENDING_MARKER + good},
+            {'metric_group_code': 'INTERESTCOVERAGE__INTEREST', 'notes': 'y ' + tools.PENDING_MARKER + good},
+            {'metric_group_code': 'BROKEN__X', 'notes': tools.PENDING_MARKER + '{not json'},
+            {'metric_group_code': 'REVENUEAGAIN__X', 'notes': tools.PENDING_MARKER + json.dumps(
+                {'MetricName': 'Revenue', 'Formula': 'r', 'Unit': 'Currency'})}]   # same name as a catalog metric
+    monkeypatch.setattr(tools, 'run_query', fake_athena(TABLE_METRICS, rows))
+    with caplog.at_level(logging.WARNING):
+        result = tools.AthenaRepository().metrics()
+    pending = [d for d in result if d.Availability == MetricAvailability.PENDING]
+    assert [(d.MetricId, d.MetricName, d.Unit, d.ColumnName, d.Aliases) for d in pending] == [
+        ('INTERESTCOVERAGE', 'Interest Coverage', 'Ratio', 'PENDING', ['ICR'])]
+    assert 'BROKEN' in caplog.text

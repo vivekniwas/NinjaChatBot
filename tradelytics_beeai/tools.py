@@ -14,7 +14,7 @@ from typing import Any
 from uuid import uuid4
 from pydantic import BaseModel
 from schemas import *
-from athena_client import run_query
+from athena_client import run_insert, run_query
 from math import isfinite
 import logging
 from metric_catalog import CURRENCY, CURRENCY_PER_SHARE, METRIC_CATALOG, METRICS_TABLE
@@ -118,8 +118,54 @@ AMOUNT_UNITS = {CURRENCY, CURRENCY_PER_SHARE}
 
 
 def sql_literal(text: str) -> str:
-    """Quote a fixed text from this code as an SQL string. Never use it for user input."""
+    """Quote text as an SQL string literal (single quotes are doubled).
+    Used only where Athena does not accept parameters (VALUES lists, fixed names)."""
+    if '\x00' in text:
+        raise ValueError('Text contains a NUL character')
     return "'" + text.replace("'", "''") + "'"
+
+
+# New metrics are saved in the dictionary (as the supervisor decided), one row per tag:
+# - metric_group_code is '<METRICCODE>__<COMPONENT>', so existing groups (CFO, REVENUE, ...) are never touched
+# - is_active is 'N', so the metric views (which use is_active = 'Y') ignore the rows until reviewed
+# - notes hold the tag logic and, at the end, the metric definition as JSON after PENDING_MARKER
+PENDING_MARKER = 'Pending metric definition: '
+
+
+def metric_code(name: str) -> str:
+    code = re.sub(r'[^A-Z0-9]+', '', name.upper())
+    if not code:
+        raise ValueError(f'Metric name has no letters or digits: {name!r}')
+    return code
+
+
+def dictionary_rows(finding) -> list[tuple]:
+    """Dictionary rows for one metric definition: (componentname, metric_group_code, priority, role, is_active, notes)."""
+    code = metric_code(finding.MetricName)
+    definition = json.dumps({'MetricName': finding.MetricName, 'Description': finding.MetricDescription,
+                             'Formula': finding.CalculationLogic.Formula, 'Unit': finding.CalculationLogic.OutputUnit,
+                             'Aliases': finding.MetricAliases, 'FindingId': finding.XBRLFindingId}, ensure_ascii=False)
+    rows = []
+    for c in finding.CalculationComponents:
+        best = min(t.HeuristicPriority for t in c.AlternativeTags)
+        group = f'{code}__{c.VariableName.upper()}'
+        for t in c.AlternativeTags:
+            tag = t.TagName.strip().casefold()
+            if not re.fullmatch(r'[a-z0-9_]+', tag):
+                raise ValueError(f'Invalid tag name: {t.TagName!r}')
+            text = (f'{t.TagDescription.strip()} Selection: {t.SelectionLogic.strip()} '
+                    f'Component: {c.ComponentName.strip()} ({c.TimePeriodRequirement.Period.value}).')
+            notes = text.replace(PENDING_MARKER, '') + ' ' + PENDING_MARKER + definition
+            rows.append((tag, group, int(t.HeuristicPriority), 'primary' if t.HeuristicPriority == best else 'secondary', 'N', notes))
+    return rows
+
+
+def pending_metric(notes: str):
+    """Read the metric definition saved at the end of a dictionary row's notes."""
+    _, marker, data = (notes or '').partition(PENDING_MARKER)
+    if not marker:
+        return None
+    return json.loads(data)
 
 
 def portfolio_type_definitions() -> list:
@@ -215,8 +261,25 @@ class AthenaRepository:
         unknown = sorted(in_table - {d.ColumnName for d in METRIC_CATALOG})
         if unknown:
             log.warning('Metrics in %s but not in metric_catalog.py (left out): %s', METRICS_TABLE, unknown)
-        # Pending metrics from the registry are added once the registry table is agreed.
-        return result
+        # New metrics saved by the chatbot (inactive dictionary rows) are listed as Pending.
+        known = {n.casefold() for d in METRIC_CATALOG for n in [d.MetricName, *d.Aliases]}
+        pending = {}
+        for r in run_query(f"SELECT metric_group_code, notes FROM {DICTIONARY_TABLE} WHERE is_active = 'N' AND strpos(notes, ?) > 0",
+                           [PENDING_MARKER]):
+            code = r['metric_group_code'].split('__')[0]
+            if code in pending:
+                continue
+            try:
+                d = pending_metric(r['notes'])
+                definition = MetricDefinition(MetricId=code, MetricName=d['MetricName'], Description=d.get('Description') or d['Formula'],
+                                              ColumnName='PENDING', Unit=d['Unit'], Aliases=d.get('Aliases') or [],
+                                              Availability=MetricAvailability.PENDING)
+            except Exception:
+                log.warning('Could not read the pending metric definition for %s', code)
+                continue
+            if definition.MetricName.casefold() not in known:
+                pending[code] = definition
+        return result + [pending[k] for k in sorted(pending)]
     def rankings(self):
         # Search uses the Fundamental ranking only (one star column per portfolio type).
         columns = list(PORTFOLIO_STAR_COLUMNS.values())
@@ -371,7 +434,22 @@ class AthenaRepository:
             results.append(InstrumentSearchResult(**values, MetricValues=metric_values))
         return results
     def save(self, finding):
-        raise NotImplementedError('TODO: idempotent Iceberg MERGE into pending metric registry; return actual receipt')
+        # Saved as inactive dictionary rows (see dictionary_rows). Writes are off unless ATHENA_ALLOW_WRITES=1.
+        code = metric_code(finding.MetricName)
+        existing = run_query(f'SELECT notes FROM {DICTIONARY_TABLE} WHERE strpos(metric_group_code, ?) = 1', [code + '__'])
+        if existing:
+            if any(finding.XBRLFindingId in (r['notes'] or '') for r in existing):  # same definition saved before
+                return MetricSaveResult(XBRLFindingId=finding.XBRLFindingId, MetricName=finding.MetricName,
+                                        SavedSuccessfully=True, StoredMetricId=code)
+            return MetricSaveResult(XBRLFindingId=finding.XBRLFindingId, MetricName=finding.MetricName, SavedSuccessfully=False,
+                                    ErrorMessage='Definition already exists; review existing dictionary entries.')
+        values = ', '.join('(' + ', '.join([sql_literal(tag), sql_literal(group), str(priority), sql_literal(role),
+                                            sql_literal(active), sql_literal(notes)]) + ')'
+                           for tag, group, priority, role, active, notes in dictionary_rows(finding))
+        run_insert(f'INSERT INTO {DICTIONARY_TABLE} (componentname, metric_group_code, priority, role, is_active, notes) '
+                   f'VALUES {values}', DICTIONARY_TABLE)
+        return MetricSaveResult(XBRLFindingId=finding.XBRLFindingId, MetricName=finding.MetricName,
+                                SavedSuccessfully=True, StoredMetricId=code)
 
 
 DEMO_TAGS = [
