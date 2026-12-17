@@ -1,3 +1,19 @@
+"""Read-only Athena query helper for AthenaRepository.
+
+Configuration (environment variables only; never hard-code these in the repo):
+    AWS_REGION         AWS region of the Athena workgroup (falls back to AWS_DEFAULT_REGION)
+    ATHENA_DATABASE    Glue database, default 'traderninja'
+    ATHENA_WORKGROUP   Athena workgroup, default 'primary'
+    ATHENA_OUTPUT      S3 URI for query results, e.g. s3://bucket/prefix/
+                       (optional if the workgroup already defines a result location)
+
+Safety:
+    - Only SELECT / WITH statements are accepted.
+    - Values are passed as Athena ExecutionParameters (positional '?' placeholders),
+      never formatted into the SQL text.
+    - Polling is bounded by a timeout; a timed-out query is cancelled.
+    - Results larger than max_rows raise instead of being silently truncated.
+"""
 from __future__ import annotations
 
 import logging

@@ -1,3 +1,4 @@
+"""Tests for metric_catalog.py and metrics(). Uses a fake run_query, so no AWS calls are made."""
 import json
 import logging
 import re
