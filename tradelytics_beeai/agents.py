@@ -51,6 +51,15 @@ Use GetInstrumentRankingSchema and BuildInstrumentSearchQuery. Return Instrument
 def wire(model: BaseModel) -> dict:
     return model.model_dump(mode='json', round_trip=True)
 
+def bind_inquiry_id(value: T, inquiry_id: str) -> T:
+    """Python assigns correlation IDs. A model may return a different InquiryId string."""
+    returned = getattr(value, 'InquiryId', None)
+    if returned == inquiry_id:
+        return value
+    LOG.warning('Replacing model InquiryId %r with request InquiryId %r', returned, inquiry_id)
+    emit('Replaced model InquiryId with request InquiryId', returned=None if returned is None else str(returned)[:80])
+    return value.model_copy(update={'InquiryId': inquiry_id})
+
 async def catalog() -> TradelyticsReferenceData:
     return TradelyticsReferenceData(
         AvailableSectors=TypeAdapter(list[SectorDefinition]).validate_python(await call_tool('GetAvailableSectors')),
@@ -143,9 +152,7 @@ class BeeAICoordinator(AgentBase):
         try:
             emit(f"{type(self).__name__}: loading catalog")
             ref = await catalog()
-            analysis = await self.reason({'UserInquiry': wire(inquiry), 'ReferenceData': wire(ref)}, BeeAICoordinatorOutput)
-            if analysis.InquiryId != inquiry.InquiryId:
-                raise RuntimeError('Inquiry ID mismatch')
+            analysis = bind_inquiry_id(await self.reason({'UserInquiry': wire(inquiry), 'ReferenceData': wire(ref)}, BeeAICoordinatorOutput), inquiry.InquiryId)
             validate_findings(analysis, ref)
             resolved, saved = [], []
             if analysis.MetricFindings:
@@ -192,9 +199,7 @@ class XBRLResolverAgent(AgentBase):
     allowed_tools = {'SearchXBRLTags', 'GetXBRLTagDefinition', 'GetXBRLTagCoverage', 'GetXBRLFactsSample'}
 
     async def run(self, request: XBRLResolverAgentInput) -> XBRLResolverAgentOutput:
-        draft = await self.reason(wire(request), XBRLResolverAgentOutput)
-        if draft.InquiryId != request.InquiryId:
-            raise RuntimeError('Resolver inquiry ID mismatch')
+        draft = bind_inquiry_id(await self.reason(wire(request), XBRLResolverAgentOutput), request.InquiryId)
         expected = {m.FindingId: m for m in request.MetricFindings}
         accepted, errors, seen = [], list(draft.ErrorFindings), set()
         for finding in draft.XBRLFindings:

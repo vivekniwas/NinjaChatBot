@@ -44,6 +44,19 @@ class EmbeddedTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(runtime.calls),1)
         self.assertTrue(any(e.get('tool')=='SearchInstruments' for e in events))
 
+    async def test_coordinator_replaces_model_inquiry_id(self):
+        inquiry=UserInquiry(SessionId='test-session',InquiryText='Exceptional fundamental semiconductors')
+        runtime=FakeRuntime([{'InquiryId':'model-generated-id','SearchFindings':[
+            {'Type':'Ranking','Ranking':'Fundamental','ColumnName':'FundamentalOutlook','Criteria':'=','Threshold':'Exceptional'},
+            {'Type':'Sector','SectorNames':['Semiconductors']}]}])
+        events=[]
+        with progress_scope(events.append):
+            result=await BeeAICoordinator(EmbeddedChatModel(runtime)).run(inquiry)
+        self.assertEqual(result.Status,ResponseStatus.SUCCESS)
+        self.assertEqual(result.InquiryId,inquiry.InquiryId)
+        self.assertEqual([i.Instrument for i in result.Instruments],['DEMO1'])
+        self.assertTrue(any(e['message']=='Replaced model InquiryId with request InquiryId' for e in events))
+
     async def test_xbrl_native_tool_observation(self):
         runtime=FakeRuntime([{'action':'tool','tool':'SearchXBRLTags','arguments_json':'{"request":{"FinancialConcept":"cash flow"}}'},
                              {'action':'final','tool':'','arguments_json':'{}'}, {'answer':'done'}])
