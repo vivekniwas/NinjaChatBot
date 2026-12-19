@@ -144,6 +144,37 @@ def validate_findings(analysis: BeeAICoordinatorOutput, ref: TradelyticsReferenc
     analysis.MetricFindings = [m for m in analysis.MetricFindings if m.MetricName.casefold() not in known]
 
 
+def unavailable_metric_message(metric_findings, xbrl_findings, save_results) -> str:
+    """Tell the user an unavailable metric will be calculated from the identified XBRL definition."""
+    saved = {result.MetricName.casefold() for result in save_results if result.SavedSuccessfully}
+    by_name = {finding.MetricName.casefold(): finding for finding in xbrl_findings}
+    blocks = []
+    for metric in metric_findings:
+        lines = [f'{metric.MetricName} is not available for searching.']
+        finding = by_name.get(metric.MetricName.casefold())
+        if finding is None:
+            lines.append('The XBRL tags and calculation logic for this metric could not be identified.')
+            blocks.append('\n'.join(lines))
+            continue
+        tags = []
+        for component in finding.CalculationComponents:
+            for tag in component.AlternativeTags:
+                if tag.QualifiedTagName not in tags:
+                    tags.append(tag.QualifiedTagName)
+        lines.append('It will be calculated soon using these XBRL tags:')
+        lines.extend(f'- {tag}' for tag in tags)
+        lines.append('Logic: ' + finding.CalculationLogic.CalculationDescription)
+        lines.append('Formula: ' + finding.CalculationLogic.Formula)
+        if finding.CalculationLogic.CalculationSteps:
+            lines.append('Steps: ' + ' '.join(finding.CalculationLogic.CalculationSteps))
+        if metric.MetricName.casefold() in saved:
+            lines.append('The definition was saved and will stay pending until calculation and publication.')
+        else:
+            lines.append('The definition was identified, but the save could not be confirmed.')
+        blocks.append('\n'.join(lines))
+    return '\n\n'.join(blocks)
+
+
 class BeeAICoordinator(AgentBase):
     prompt = COORDINATOR_PROMPT
     allowed_tools = {'GetAvailableSectors', 'GetAvailableMetrics', 'GetRankingDefinitions', 'GetPortfolioTypes'}
@@ -157,6 +188,8 @@ class BeeAICoordinator(AgentBase):
             plan = apply_remaining_context(inquiry.InquiryText, analysis, ref)
             validate_findings(analysis, ref)
             resolved, saved = [], []
+            xbrl_findings, save_results = [], []
+            requested_metrics = list(analysis.MetricFindings)
             if analysis.MetricFindings:
                 request = XBRLResolverAgentInput(InquiryId=inquiry.InquiryId, MetricFindings=analysis.MetricFindings)
                 try:
@@ -164,6 +197,8 @@ class BeeAICoordinator(AgentBase):
                     if result.InquiryId != inquiry.InquiryId:
                         raise RuntimeError('Resolver inquiry mismatch')
                     analysis.ErrorFindings.extend(result.ErrorFindings)
+                    xbrl_findings = list(result.XBRLFindings)
+                    save_results = list(result.SaveResults)
                     resolved = [x.MetricName for x in result.XBRLFindings]
                     saved = [s.MetricName for s in result.SaveResults if s.SavedSuccessfully]
                 except Exception:
@@ -174,16 +209,17 @@ class BeeAICoordinator(AgentBase):
                 available_metrics = [m.MetricName for m in ref.AvailableMetrics if m.Availability == MetricAvailability.AVAILABLE]
                 available_sectors = [s.SectorName for s in ref.AvailableSectors]
                 available_ranks = list(dict.fromkeys(r.Ranking for r in ref.AvailableRankings))
-                messages = ['Please refine your inquiry.'] + [e.ErrorMessage for e in analysis.ErrorFindings]
-                if FindingType.METRIC in types:
-                    messages.append('Available metrics: ' + ', '.join(available_metrics))
+                messages = []
+                if requested_metrics:
+                    messages.append(unavailable_metric_message(requested_metrics, xbrl_findings, save_results))
+                else:
+                    messages.append('Please refine your inquiry.')
+                messages.extend(e.ErrorMessage for e in analysis.ErrorFindings if e.Code != ErrorCode.UNKNOWN_METRIC)
                 if FindingType.SECTOR in types:
                     messages.append('Available sectors: ' + ', '.join(available_sectors))
                 if FindingType.RANKING in types or not analysis.HasRankingCriteria:
                     messages.append('Available rankings: ' + ', '.join(r.value for r in available_ranks))
-                if saved:
-                    messages.append('Definitions saved pending validation/calculation/publication: ' + ', '.join(saved))
-                return UserInquiryResponse(**base, Status=ResponseStatus.VALIDATION_ERROR, ResponseMessage='\n\n'.join(messages), ErrorFindings=analysis.ErrorFindings, SearchFindings=analysis.SearchFindings, NewlyResolvedMetrics=resolved, NewlySavedMetrics=saved, AvailableMetrics=available_metrics, AvailableSectors=available_sectors, AvailableRankingTypes=available_ranks, RequiresUserInput=True)
+                return UserInquiryResponse(**base, Status=ResponseStatus.VALIDATION_ERROR, ResponseMessage='\n\n'.join(m for m in messages if m), ErrorFindings=analysis.ErrorFindings, SearchFindings=analysis.SearchFindings, NewlyResolvedMetrics=resolved, NewlySavedMetrics=saved, AvailableMetrics=available_metrics, AvailableSectors=available_sectors, AvailableRankingTypes=available_ranks, RequiresUserInput=True)
             request = InstrumentSearchAgentInput(InquiryId=inquiry.InquiryId, SearchFindings=analysis.SearchFindings, LogicalOperator=analysis.LogicalOperator, PortfolioType=analysis.PortfolioType, Limit=plan.limit, SortColumn=plan.sort_column, SortDescending=plan.sort_descending)
             result = await InstrumentSearchAgent(self.llm).run(request)
             if result.InquiryId != inquiry.InquiryId:

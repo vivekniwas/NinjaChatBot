@@ -75,7 +75,7 @@ def sample_sectors(sectors):
     for name in names:
         if name not in chosen:
             chosen.append(name)
-        if len(chosen) >= 4:
+        if len(chosen) >= 5:
             break
     return chosen or names
 
@@ -86,11 +86,19 @@ def sample_questions(catalog):
     second = sectors[1] if len(sectors) > 1 else first
     third = sectors[2] if len(sectors) > 2 else first
     fourth = sectors[3] if len(sectors) > 3 else second
+    fifth = sectors[4] if len(sectors) > 4 else first
     if catalog['demo']:
         return [
             f'Find {first} instruments with Exceptional Fundamental outlook and ROE greater than 20%.',
             f'Find {second} instruments with Very Good Fundamental outlook and ROE above 15%.',
             f'Find {first} instruments with a Fundamental rank of 8 or higher.',
+            f'Find {second} instruments with Good Fundamental outlook.',
+            f'Find {first} instruments with Poor Fundamental outlook and ROE below 10%.',
+            f'For a Quality portfolio, find {first} instruments with Exceptional Fundamental outlook.',
+            f'Find the top 5 {first} instruments by ROE with Exceptional Fundamental outlook.',
+            f'Find {second} instruments with a Fundamental rank of 7 or higher and ROE greater than 20%.',
+            f'Find {first} instruments with Exceptional Fundamental outlook and Net Margin greater than 15%.',
+            f'Find {second} instruments with Good Fundamental outlook and Debt to Equity less than 1.',
         ]
     return [
         f'Find {first} stocks with Exceptional Fundamental outlook and Revenue YoY Growth above 20%.',
@@ -98,6 +106,11 @@ def sample_questions(catalog):
         f'Find {third} stocks with Good Fundamental outlook for a Quality portfolio and Book Value YoY Growth above 10%.',
         f'Find the top 10 {first} stocks by Free Cash Flow with Exceptional Fundamental outlook.',
         f'Find {first} stocks with Poor Fundamental outlook and Total Debt YoY Growth above 20%.',
+        f'Find {second} stocks with Very Good Fundamental outlook and Net Income greater than 0.',
+        f'Find {fourth} stocks with a Fundamental star rating of 4 or higher.',
+        f'Find {fifth} stocks with Exceptional Fundamental outlook and Revenue greater than 1000000000.',
+        f'Find {second} stocks with Exceptional Fundamental outlook and Net Margin greater than 15%.',
+        f'Find {third} stocks with Good Fundamental outlook and Debt to Equity less than 1.',
     ]
 
 
@@ -183,14 +196,17 @@ def render_how_to():
         f'[Tradelytics Help Center]({HELP_CENTER_URL}). '
         'Include the metric name and a threshold, for example Revenue YoY Growth above 20% '
         'or Free Cash Flow greater than 0. Growth thresholds can be written as a percent. '
-        'To rank the matches, ask for the top N by a metric, for example top 10 by Free Cash Flow.'
+        'To rank the matches, ask for the top N by a metric, for example top 10 by Free Cash Flow. '
+        'If a requested metric is not available yet, the search identifies the XBRL tags and calculation logic, '
+        'saves that definition, and shows that the metric will be calculated soon.'
     )
 
     st.markdown('#### Sample questions')
     questions = sample_questions(catalog) if catalog else [
         'Find Information Technology stocks with Exceptional Fundamental outlook and Revenue YoY Growth above 20%.',
-        'Find Health Care instruments with Very Good Fundamental outlook and Free Cash Flow greater than 0.',
-        'Find Financials stocks with a Fundamental star rating of 4 or higher and Earnings per Share YoY Growth above 15%.',
+        'For a Growth portfolio type, find Health Care instruments with Exceptional Fundamental outlook and Free Cash Flow greater than 0.',
+        'Find Health Care stocks with Exceptional Fundamental outlook and Net Margin greater than 15%.',
+        'Find Financials stocks with Good Fundamental outlook and Debt to Equity less than 1.',
     ]
     for question in questions:
         st.markdown(f'- {question}')
