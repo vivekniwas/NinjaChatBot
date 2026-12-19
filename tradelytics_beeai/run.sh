@@ -3,7 +3,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 
 export LLM_PROVIDER="${LLM_PROVIDER:-bedrock}"
-export TRADELYTICS_DEMO="${TRADELYTICS_DEMO:-1}"
+export TRADELYTICS_DEMO="${TRADELYTICS_DEMO:-0}"
 export BEDROCK_REGION="${BEDROCK_REGION:-${AWS_REGION:-${AWS_DEFAULT_REGION:-us-east-1}}}"
 export BEDROCK_MODEL_ID="${BEDROCK_MODEL_ID:-us.amazon.nova-micro-v1:0}"
 if [[ "$LLM_PROVIDER" == "embedded" && -z "${LLM_MODEL_PATH:-}" ]]; then
