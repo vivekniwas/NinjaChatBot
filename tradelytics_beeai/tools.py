@@ -690,8 +690,15 @@ def compile_query(request: InstrumentSearchAgentInput) -> InstrumentSearchQuery:
             if any(not s or len(s)>64 for s in f.Instruments): raise ValueError('Invalid symbol')
             p,v=in_list('"Instrument"',f.Instruments); other_parts.append(p); other_values.extend(v)
     if not rank_parts: raise ValueError('Mandatory ranking missing')
+    order='"Instrument"'
+    if request.SortColumn:
+        allowed={r.ColumnName for r in ranks}|set(metrics)
+        if request.SortColumn not in allowed: raise ValueError('Unrecognized sort column')
+        if request.SortColumn not in columns: columns.append(request.SortColumn)
+        direction='DESC' if request.SortDescending else 'ASC'
+        order=quote_identifier(request.SortColumn)+' '+direction+' NULLS LAST, "Instrument"'
     where=' AND '.join(['('+(' '+request.LogicalOperator.value+' ').join(rank_parts)+')',*other_parts])
-    sql='SELECT '+', '.join(map(quote_identifier,columns))+' FROM "InstrumentRankingAndAnalysis" WHERE '+where+' ORDER BY "Instrument" LIMIT '+str(request.Limit)+' OFFSET '+str(request.Offset)
+    sql='SELECT '+', '.join(map(quote_identifier,columns))+' FROM "InstrumentRankingAndAnalysis" WHERE '+where+' ORDER BY '+order+' LIMIT '+str(request.Limit)+' OFFSET '+str(request.Offset)
     params=[QueryParameter(ParameterName=f'p{i+1}',ParameterValue=v) for i,v in enumerate(rank_values+other_values)]
     return InstrumentSearchQuery(SQLQuery=sql,Parameters=params,QueryDescription='Validated ranking and optional sector/metric/instrument filters',ExpectedColumns=columns,MaxResults=request.Limit)
 

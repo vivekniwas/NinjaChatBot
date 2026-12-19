@@ -442,6 +442,8 @@ class InstrumentSearchAgentInput(SchemaModel):
     PortfolioType: PortfolioType = PortfolioType.BALANCED
     Limit: int = Field(default=100, ge=1, le=5000)
     Offset: int = Field(default=0, ge=0)
+    SortColumn: str | None = None
+    SortDescending: bool = True
 
     @model_validator(mode='after')
     def validate_search(self):

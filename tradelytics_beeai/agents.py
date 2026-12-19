@@ -12,6 +12,7 @@ from pydantic import BaseModel, TypeAdapter
 from llm import create_model
 from diagnostics import emit
 from local_tools import call_tool, native_tools
+from inquiry_context import apply_remaining_context
 
 from schemas import (
     UserInquiry, UserInquiryResponse, BeeAICoordinatorOutput,
@@ -153,6 +154,7 @@ class BeeAICoordinator(AgentBase):
             emit(f"{type(self).__name__}: loading catalog")
             ref = await catalog()
             analysis = bind_inquiry_id(await self.reason({'UserInquiry': wire(inquiry), 'ReferenceData': wire(ref)}, BeeAICoordinatorOutput), inquiry.InquiryId)
+            plan = apply_remaining_context(inquiry.InquiryText, analysis, ref)
             validate_findings(analysis, ref)
             resolved, saved = [], []
             if analysis.MetricFindings:
@@ -182,7 +184,7 @@ class BeeAICoordinator(AgentBase):
                 if saved:
                     messages.append('Definitions saved pending validation/calculation/publication: ' + ', '.join(saved))
                 return UserInquiryResponse(**base, Status=ResponseStatus.VALIDATION_ERROR, ResponseMessage='\n\n'.join(messages), ErrorFindings=analysis.ErrorFindings, SearchFindings=analysis.SearchFindings, NewlyResolvedMetrics=resolved, NewlySavedMetrics=saved, AvailableMetrics=available_metrics, AvailableSectors=available_sectors, AvailableRankingTypes=available_ranks, RequiresUserInput=True)
-            request = InstrumentSearchAgentInput(InquiryId=inquiry.InquiryId, SearchFindings=analysis.SearchFindings, LogicalOperator=analysis.LogicalOperator, PortfolioType=analysis.PortfolioType)
+            request = InstrumentSearchAgentInput(InquiryId=inquiry.InquiryId, SearchFindings=analysis.SearchFindings, LogicalOperator=analysis.LogicalOperator, PortfolioType=analysis.PortfolioType, Limit=plan.limit, SortColumn=plan.sort_column, SortDescending=plan.sort_descending)
             result = await InstrumentSearchAgent(self.llm).run(request)
             if result.InquiryId != inquiry.InquiryId:
                 raise RuntimeError('Search inquiry mismatch')

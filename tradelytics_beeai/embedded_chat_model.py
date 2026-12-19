@@ -77,6 +77,9 @@ class EmbeddedChatModel:
         for attempt in range(2):
             emit(f'{agent_name}: structured output attempt {attempt+1}')
             raw = await self.runtime.generate(messages+[{'role':'user','content':directive}], schema)
+            if output.__name__ == 'BeeAICoordinatorOutput':
+                from inquiry_context import normalize_coordinator_json
+                raw = normalize_coordinator_json(raw)
             try:
                 return output.model_validate_json(raw)
             except Exception as exc:

@@ -94,9 +94,9 @@ def sample_questions(catalog):
         ]
     return [
         f'Find {first} stocks with Exceptional Fundamental outlook and Revenue YoY Growth above 20%.',
-        f'Find {second} instruments with Very Good Fundamental outlook and Free Cash Flow greater than 0.',
+        f'For a Growth portfolio type, find {second} instruments with Exceptional Fundamental outlook and Free Cash Flow greater than 0.',
         f'Find {third} stocks with Good Fundamental outlook for a Quality portfolio and Book Value YoY Growth above 10%.',
-        f'Find {fourth} stocks with a Fundamental star rating of 4 or higher and Earnings per Share YoY Growth above 15%.',
+        f'Find the top 10 {first} stocks by Free Cash Flow with Exceptional Fundamental outlook.',
         f'Find {first} stocks with Poor Fundamental outlook and Total Debt YoY Growth above 20%.',
     ]
 
@@ -106,7 +106,8 @@ def render_how_to():
     st.markdown(
         'Ask for instruments in plain language. Every inquiry needs at least one '
         '**Fundamental ranking** criterion. You can add a sector, a metric with a threshold, '
-        'and a portfolio type. Each inquiry is read on its own, so include every filter you want applied.'
+        'a portfolio type, and a top-N order such as top 10 by Free Cash Flow. '
+        'Each inquiry is read on its own, so include every filter you want applied.'
     )
 
     demo = os.getenv('TRADELYTICS_DEMO') == '1'
@@ -181,7 +182,8 @@ def render_how_to():
         'For the list of metrics under Fundamental Assessment that can be searched, open the '
         f'[Tradelytics Help Center]({HELP_CENTER_URL}). '
         'Include the metric name and a threshold, for example Revenue YoY Growth above 20% '
-        'or Free Cash Flow greater than 0. Growth thresholds can be written as a percent.'
+        'or Free Cash Flow greater than 0. Growth thresholds can be written as a percent. '
+        'To rank the matches, ask for the top N by a metric, for example top 10 by Free Cash Flow.'
     )
 
     st.markdown('#### Sample questions')
