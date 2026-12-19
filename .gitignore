@@ -53,3 +53,7 @@ __pycache__/
 *.log
 .pytest_cache/
 .aws/
+
+# Model weights and local Streamlit secrets
+*.gguf
+**/.streamlit/secrets.toml

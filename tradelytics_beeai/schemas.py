@@ -30,7 +30,15 @@ class RankingOutlook(str, Enum):
     EXCEPTIONAL = 'Exceptional'
     VERY_GOOD = 'Very Good'
     GOOD = 'Good'
-    BAD = 'Bad'
+    POOR = 'Poor'
+
+
+class PortfolioType(str, Enum):
+    """Rebalancing objective. It decides which Fundamental star rating is used."""
+    BALANCED = 'Balanced'
+    GROWTH = 'Growth'
+    VALUE = 'Value'
+    QUALITY = 'Quality'
 
 
 class ComparisonCriteria(str, Enum):
@@ -136,10 +144,17 @@ class RankingDefinition(SchemaModel):
     Description: str | None = None
 
 
+class PortfolioTypeDefinition(SchemaModel):
+    PortfolioType: PortfolioType
+    Description: str
+    IsDefault: bool = False
+
+
 class TradelyticsReferenceData(SchemaModel):
     AvailableSectors: list[SectorDefinition]
     AvailableMetrics: list[MetricDefinition]
     AvailableRankings: list[RankingDefinition]
+    AvailablePortfolioTypes: list[PortfolioTypeDefinition] = Field(default_factory=list)
     CatalogVersion: str | None = None
     RetrievedAt: datetime = Field(default_factory=utc_now)
 
@@ -386,6 +401,7 @@ class BeeAICoordinatorOutput(SchemaModel):
     SearchFindings: list[SearchFinding] = Field(default_factory=list)
     MetricFindings: list[MetricFinding] = Field(default_factory=list)
     LogicalOperator: LogicalOperator = LogicalOperator.AND
+    PortfolioType: PortfolioType = PortfolioType.BALANCED
     ResponseMessage: str | None = None
 
     @computed_field
@@ -411,7 +427,7 @@ class BeeAICoordinatorOutput(SchemaModel):
     @model_validator(mode='after')
     def enforce_ranking_requirement(self):
         if not self.HasRankingCriteria and not any(e.Type == FindingType.RANKING for e in self.ErrorFindings):
-            self.ErrorFindings.append(ErrorFinding(Type=FindingType.RANKING, Code=ErrorCode.MISSING_RANKING, ErrorMessage='Specify at least one Technical, Qualitative or Fundamental ranking criterion with a threshold.', AvailableValues=[r.value for r in RankingType]))
+            self.ErrorFindings.append(ErrorFinding(Type=FindingType.RANKING, Code=ErrorCode.MISSING_RANKING, ErrorMessage='Specify at least one ranking criterion with a threshold.'))
         for metric in self.MetricFindings:
             if not any(e.Code == ErrorCode.UNKNOWN_METRIC and e.RequestedValue == metric.MetricName for e in self.ErrorFindings):
                 self.ErrorFindings.append(ErrorFinding(Type=FindingType.METRIC, Code=ErrorCode.UNKNOWN_METRIC, RequestedValue=metric.MetricName, ErrorMessage=f'{metric.MetricName} is not currently available for searching.'))
@@ -423,6 +439,7 @@ class InstrumentSearchAgentInput(SchemaModel):
     InquiryId: str
     SearchFindings: list[SearchFinding] = Field(min_length=1)
     LogicalOperator: LogicalOperator = LogicalOperator.AND
+    PortfolioType: PortfolioType = PortfolioType.BALANCED
     Limit: int = Field(default=100, ge=1, le=5000)
     Offset: int = Field(default=0, ge=0)
 
