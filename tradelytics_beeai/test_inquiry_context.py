@@ -1,6 +1,7 @@
 """Remaining inquiry context applied after the coordinator schema is filled."""
 import tools
-from inquiry_context import apply_remaining_context, normalize_coordinator_json
+from inquiry_context import apply_remaining_context, normalize_coordinator_json, normalize_xbrl_json, reconcile_inquiry_filters
+from schemas import MetricFinding, SectorSearchFinding
 from schemas import (
     BeeAICoordinatorOutput, MetricSearchFinding, PortfolioType, RankingOutlook,
     RankingSearchFinding, RankingType, SectorDefinition, TradelyticsReferenceData,
@@ -32,6 +33,40 @@ def test_equals_criteria_from_the_model_is_accepted():
     parsed = BeeAICoordinatorOutput.model_validate_json(raw)
     assert parsed.PortfolioType == PortfolioType.GROWTH
     assert parsed.SearchFindings[0].Criteria == '='
+
+
+def test_xbrl_output_gets_missing_tag_selection_logic():
+    raw = normalize_xbrl_json('{"InquiryId":"q1","ResponseMessage":"ok","XBRLFindings":[{"SourceMetricFindingId":"m1","MetricName":"Net Margin","MetricDescription":"margin","ResolutionConfidence":0.7,"CalculationComponents":[{"ComponentName":"Revenue","VariableName":"revenue","AlternativeTags":[{"TagName":"Revenues","HeuristicPriority":1,"FinancialStatement":"IncomeStatement","PeriodType":"Duration"}],"TimePeriodRequirement":{"Period":"TTM","NumberOfQuarters":4,"PeriodType":"Duration","Aggregation":"Sum"}}],"CalculationLogic":{"Formula":"revenue","RequiredQuarters":4,"OutputUnit":"Currency"}}]}')
+    payload = __import__('json').loads(raw)
+    component = payload['XBRLFindings'][0]['CalculationComponents'][0]
+    assert component['TagSelectionLogic']
+    assert component['AlternativeTags'][0]['SelectionLogic']
+    assert component['TimePeriodRequirement']['PeriodSelectionLogic']
+    assert payload['XBRLFindings'][0]['CalculationLogic']['CalculationSteps']
+
+
+def test_xbrl_string_tags_become_objects():
+    raw = normalize_xbrl_json('{"InquiryId":"q1","ResponseMessage":"ok","XBRLFindings":[{"SourceMetricFindingId":"m1","MetricName":"Net Margin","CalculationComponents":[{"ComponentName":"Net income","VariableName":"net_income","AlternativeTags":["us-gaap:netincomeloss"]},{"ComponentName":"Revenue","VariableName":"revenue","AlternativeTags":["us-gaap:revenue"]}],"CalculationLogic":{"Formula":"net_income / revenue","OutputUnit":"Fraction"}}]}')
+    from schemas import XBRLResolverAgentOutput
+    parsed = XBRLResolverAgentOutput.model_validate_json(raw)
+    tags = [tag.QualifiedTagName for component in parsed.XBRLFindings[0].CalculationComponents for tag in component.AlternativeTags]
+    assert tags == ['us-gaap:netincomeloss', 'us-gaap:revenue']
+    assert parsed.XBRLFindings[0].CalculationLogic.Formula == 'net_income / revenue'
+
+
+def test_reconcile_keeps_every_metric_and_the_sector():
+    parsed = analysis(SearchFindings=[
+        {'Type': 'Ranking', 'Ranking': 'Fundamental', 'ColumnName': 'FundamentalOutlook', 'Criteria': '=', 'Threshold': 'Exceptional'},
+    ])
+    reconcile_inquiry_filters(
+        'Find Top 10, Health Care stocks with Exceptional Fundamental outlook and Net Margin greater than 15% and Free Cash Flow Growth Rate greater than 15%',
+        parsed, reference())
+    sector = next(f for f in parsed.SearchFindings if isinstance(f, SectorSearchFinding))
+    metrics = [f for f in parsed.SearchFindings if isinstance(f, MetricSearchFinding)]
+    assert sector.SectorNames == ['Health Care']
+    assert [(f.MetricName, f.Threshold) for f in metrics] == [('Free Cash Flow YoY Growth', 0.15)]
+    assert [f.MetricName for f in parsed.MetricFindings] == ['Net Margin']
+    assert parsed.MetricFindings[0].Threshold == 0.15
 
 
 def test_growth_portfolio_phrase_selects_growth_rating():

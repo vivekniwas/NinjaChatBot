@@ -118,7 +118,7 @@ def render_how_to():
     st.subheader('How to search')
     st.markdown(
         'Ask for instruments in plain language. Every inquiry needs at least one '
-        '**Fundamental ranking** criterion. You can add a sector, a metric with a threshold, '
+        '**Fundamental ranking** criterion. You can add a sector, one or more metrics with thresholds, '
         'a portfolio type, and a top-N order such as top 10 by Free Cash Flow. '
         'Each inquiry is read on its own, so include every filter you want applied.'
     )

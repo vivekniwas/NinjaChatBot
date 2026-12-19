@@ -80,6 +80,9 @@ class EmbeddedChatModel:
             if output.__name__ == 'BeeAICoordinatorOutput':
                 from inquiry_context import normalize_coordinator_json
                 raw = normalize_coordinator_json(raw)
+            elif output.__name__ == 'XBRLResolverAgentOutput':
+                from inquiry_context import normalize_xbrl_json
+                raw = normalize_xbrl_json(raw)
             try:
                 return output.model_validate_json(raw)
             except Exception as exc:

@@ -11,8 +11,8 @@ import re
 from dataclasses import dataclass
 
 from schemas import (
-    BeeAICoordinatorOutput, ComparisonCriteria, FindingType, MetricAvailability, MetricSearchFinding,
-    PortfolioType, RankingOutlook, RankingSearchFinding, RankingType, TradelyticsReferenceData,
+    BeeAICoordinatorOutput, ComparisonCriteria, ErrorCode, FindingType, MetricAvailability, MetricFinding, MetricSearchFinding,
+    PortfolioType, RankingOutlook, RankingSearchFinding, RankingType, SectorSearchFinding, TradelyticsReferenceData,
 )
 
 FRACTION_UNITS = {'Fraction', 'FractionPerQuarter'}
@@ -39,6 +39,27 @@ TOP_PATTERN = re.compile(r'\b(?:top|first|highest)\s+(\d+)\b|\b(\d+)\s+(?:highes
 BY_PATTERN = re.compile(r'\bby\s+([A-Za-z][A-Za-z0-9 /&-]{1,80})', re.I)
 PERCENT_PATTERN = re.compile(r'\d+(?:\.\d+)?\s*(?:%|percent\b)', re.I)
 ASCENDING_PATTERN = re.compile(r'\b(?:bottom|lowest|smallest|worst)\b', re.I)
+CONDITION_PATTERN = re.compile(
+    r'(?P<cmp>greater than or equal to|less than or equal to|greater than|less than|at least|at most|'
+    r'above|below|over|under|>=|<=|>|<)\s*(?P<num>-?\d+(?:\.\d+)?)\s*(?P<pct>%|percent)?',
+    re.I,
+)
+CONDITION_CRITERIA = {
+    'greater than or equal to': ComparisonCriteria.GREATER_THAN_EQUAL,
+    'at least': ComparisonCriteria.GREATER_THAN_EQUAL,
+    '>=': ComparisonCriteria.GREATER_THAN_EQUAL,
+    'less than or equal to': ComparisonCriteria.LESS_THAN_EQUAL,
+    'at most': ComparisonCriteria.LESS_THAN_EQUAL,
+    '<=': ComparisonCriteria.LESS_THAN_EQUAL,
+    'greater than': ComparisonCriteria.GREATER_THAN,
+    'above': ComparisonCriteria.GREATER_THAN,
+    'over': ComparisonCriteria.GREATER_THAN,
+    '>': ComparisonCriteria.GREATER_THAN,
+    'less than': ComparisonCriteria.LESS_THAN,
+    'below': ComparisonCriteria.LESS_THAN,
+    'under': ComparisonCriteria.LESS_THAN,
+    '<': ComparisonCriteria.LESS_THAN,
+}
 CRITERIA_ALIASES = {
     '=': '=', '==': '=', 'eq': '=', 'equal': '=', 'equals': '=', 'is': '=',
     '>': '>', 'gt': '>', 'greater': '>', 'greater than': '>', 'above': '>',
@@ -176,6 +197,226 @@ def normalize_coordinator_json(raw: str) -> str:
             mapped = CRITERIA_ALIASES.get(criteria.strip().casefold())
             if mapped:
                 finding['Criteria'] = mapped
+    return json.dumps(payload, ensure_ascii=False)
+
+
+def resolve_metric_phrase(phrase: str, ref: TradelyticsReferenceData):
+    """Match a metric phrase to one available catalog metric. Trailing 'rate' is optional."""
+    candidates = [phrase, re.sub(r'\brate\b', '', phrase, flags=re.I)]
+    for candidate in candidates:
+        needle = _compact(candidate)
+        if not needle:
+            continue
+        exact = []
+        for metric in ref.AvailableMetrics:
+            if metric.Availability != MetricAvailability.AVAILABLE:
+                continue
+            names = [metric.MetricName, metric.ColumnName, *metric.Aliases]
+            if any(_compact(name) == needle for name in names if name):
+                exact.append(metric)
+        if len(exact) == 1:
+            return exact[0]
+    return None
+
+
+def metric_phrase_before(text: str, start: int) -> str:
+    prefix = text[:start]
+    prefix = re.split(r'\band\b|,|;', prefix, flags=re.I)[-1]
+    prefix = re.sub(r'^.*\b(?:with|and|where|having)\b', '', prefix, flags=re.I)
+    prefix = re.sub(r'\b(?:stocks?|instruments?|companies)\b', '', prefix, flags=re.I)
+    return prefix.strip(' :')
+
+
+def mentioned_sectors(text: str, ref: TradelyticsReferenceData) -> list[str]:
+    found = []
+    for sector in ref.AvailableSectors:
+        names = [sector.SectorName, *sector.Aliases]
+        if any(re.search(r'\b' + re.escape(name) + r'\b', text, re.I) for name in names if name):
+            found.append(sector.SectorName)
+    return found
+
+
+def reconcile_inquiry_filters(text: str, analysis: BeeAICoordinatorOutput, ref: TradelyticsReferenceData) -> None:
+    """Keep every sector and metric stated in the inquiry, including more than one metric."""
+    sectors = mentioned_sectors(text, ref)
+    if sectors:
+        existing = next((finding for finding in analysis.SearchFindings if isinstance(finding, SectorSearchFinding)), None)
+        if existing is None:
+            analysis.SearchFindings.append(SectorSearchFinding(SectorNames=sectors))
+        else:
+            existing.SectorNames = list(dict.fromkeys([*existing.SectorNames, *sectors]))
+
+    promoted = []
+    kept_metric_findings = []
+    for finding in analysis.MetricFindings:
+        metric = resolve_metric_phrase(finding.MetricName, ref)
+        if metric is None:
+            kept_metric_findings.append(finding)
+            continue
+        promoted.append(MetricSearchFinding(
+            MetricId=metric.MetricId, MetricName=metric.MetricName, ColumnName=metric.ColumnName,
+            Unit=metric.Unit, Period=metric.DefaultTimePeriod, Criteria=finding.Criteria,
+            Threshold=finding.Threshold, UpperThreshold=finding.UpperThreshold,
+        ))
+    analysis.MetricFindings = kept_metric_findings
+    analysis.SearchFindings.extend(promoted)
+
+    present_ids = {finding.MetricId for finding in analysis.SearchFindings if isinstance(finding, MetricSearchFinding)}
+    present_unknown = {finding.MetricName.casefold() for finding in analysis.MetricFindings}
+    for match in CONDITION_PATTERN.finditer(text):
+        phrase = metric_phrase_before(text, match.start())
+        if not phrase or named_outlook(phrase) or named_star(phrase) is not None:
+            continue
+        criteria = CONDITION_CRITERIA[match.group('cmp').casefold()]
+        threshold = float(match.group('num'))
+        metric = resolve_metric_phrase(phrase, ref)
+        if metric is not None:
+            if metric.MetricId in present_ids:
+                continue
+            if metric.Unit in FRACTION_UNITS and (match.group('pct') or PERCENT_PATTERN.search(text)) and abs(threshold) > 1:
+                threshold = threshold / 100
+            analysis.SearchFindings.append(MetricSearchFinding(
+                MetricId=metric.MetricId, MetricName=metric.MetricName, ColumnName=metric.ColumnName,
+                Unit=metric.Unit, Period=metric.DefaultTimePeriod, Criteria=criteria, Threshold=threshold,
+            ))
+            present_ids.add(metric.MetricId)
+            continue
+        if phrase.casefold() in present_unknown:
+            continue
+        analysis.MetricFindings.append(MetricFinding(
+            MetricName=phrase, Criteria=criteria, Threshold=threshold / 100 if match.group('pct') and threshold > 1 else threshold,
+            OriginalUserText=phrase,
+        ))
+        present_unknown.add(phrase.casefold())
+    normalize_fraction_thresholds(text, analysis)
+    analysis.ErrorFindings = [
+        error for error in analysis.ErrorFindings
+        if not (error.Code == ErrorCode.UNKNOWN_METRIC and error.RequestedValue and resolve_metric_phrase(error.RequestedValue, ref))
+    ]
+
+
+XBRL_TAG_FIELDS = {
+    'Taxonomy', 'TagName', 'TagDescription', 'HeuristicPriority', 'FinancialStatement', 'PeriodType',
+    'ExpectedUnit', 'SignRule', 'SelectionLogic', 'ApplicabilityConditions', 'Evidence',
+}
+XBRL_PERIOD_FIELDS = {
+    'Period', 'NumberOfQuarters', 'PeriodType', 'Aggregation', 'QuarterOffset', 'RequiredObservations',
+    'ConvertYTDToDiscreteQuarter', 'RequireConsecutiveQuarters', 'RequireFiscalPeriodAlignment',
+    'AsOfFilingDateOnly', 'PeriodSelectionLogic',
+}
+XBRL_COMPONENT_FIELDS = {
+    'ComponentName', 'VariableName', 'Description', 'AlternativeTags', 'TimePeriodRequirement',
+    'MissingPolicy', 'TagSelectionLogic',
+}
+XBRL_LOGIC_FIELDS = {
+    'Formula', 'CalculationDescription', 'CalculationSteps', 'RequiredQuarters', 'OutputUnit',
+    'OutputMultiplier', 'DecimalPrecision', 'HandleDivisionByZero', 'MissingComponentPolicy',
+    'ValidationRules', 'Assumptions',
+}
+XBRL_FINDING_FIELDS = {
+    'XBRLFindingId', 'SourceMetricFindingId', 'MetricName', 'MetricDescription', 'MetricAliases',
+    'CalculationComponents', 'CalculationLogic', 'ResolutionConfidence', 'Evidence', 'ResolutionNotes',
+    'Status', 'CreatedBy', 'CreatedAt', 'DefinitionVersion',
+}
+
+
+def _keep_fields(payload: dict, allowed: set[str]) -> dict:
+    return {key: value for key, value in payload.items() if key in allowed}
+
+
+def _tag_from_name(value: str, priority: int, period_type: str) -> dict:
+    taxonomy, tag_name = 'us-gaap', value.strip()
+    if ':' in tag_name:
+        taxonomy, tag_name = tag_name.split(':', 1)
+    return {
+        'Taxonomy': taxonomy or 'us-gaap',
+        'TagName': tag_name,
+        'TagDescription': tag_name,
+        'HeuristicPriority': priority,
+        'FinancialStatement': 'BalanceSheet' if period_type == 'Instant' else 'IncomeStatement',
+        'PeriodType': period_type,
+        'SelectionLogic': 'Prefer this tag when it is reported.',
+    }
+
+
+def normalize_xbrl_json(raw: str) -> str:
+    """Fill required XBRL wording the model omitted so the resolver schema can be populated."""
+    try:
+        payload = json.loads(raw)
+    except json.JSONDecodeError:
+        return raw
+    if not isinstance(payload, dict):
+        return raw
+    findings = []
+    for finding in payload.get('XBRLFindings') or []:
+        if not isinstance(finding, dict):
+            continue
+        finding = _keep_fields(finding, XBRL_FINDING_FIELDS)
+        finding.setdefault('MetricDescription', finding.get('MetricName') or 'Requested metric')
+        finding.setdefault('ResolutionConfidence', 0.6)
+        logic = finding.get('CalculationLogic')
+        if isinstance(logic, dict):
+            logic = _keep_fields(logic, XBRL_LOGIC_FIELDS)
+            logic.setdefault('CalculationDescription', logic.get('Formula') or 'Calculation identified from the XBRL tags.')
+            if not logic.get('CalculationSteps'):
+                logic['CalculationSteps'] = [logic.get('CalculationDescription')]
+            finding['CalculationLogic'] = logic
+        components = []
+        for component in finding.get('CalculationComponents') or []:
+            if not isinstance(component, dict):
+                continue
+            component = _keep_fields(component, XBRL_COMPONENT_FIELDS)
+            component.setdefault('TagSelectionLogic', 'Use the lowest priority available tag.')
+            component.setdefault('Description', component.get('ComponentName') or 'Calculation component')
+            component.setdefault('ComponentName', component.get('VariableName') or 'Calculation component')
+            period = component.get('TimePeriodRequirement')
+            if not isinstance(period, dict):
+                period = {}
+            period = _keep_fields(period, XBRL_PERIOD_FIELDS)
+            period.setdefault('Period', 'TTM')
+            period.setdefault('NumberOfQuarters', 4)
+            period.setdefault('PeriodType', 'Duration')
+            period.setdefault('Aggregation', 'Sum')
+            period.setdefault('PeriodSelectionLogic', 'Use the latest available filed period.')
+            component['TimePeriodRequirement'] = period
+            raw_tags = component.get('AlternativeTags') or []
+            if isinstance(raw_tags, (str, dict)):
+                raw_tags = [raw_tags]
+            tags = []
+            for index, tag in enumerate(raw_tags, start=1):
+                if isinstance(tag, str) and tag.strip():
+                    tags.append(_tag_from_name(tag, index, period['PeriodType']))
+                    continue
+                if not isinstance(tag, dict):
+                    continue
+                qualified = tag.get('QualifiedTagName')
+                tag = _keep_fields(tag, XBRL_TAG_FIELDS)
+                if not tag.get('TagName') and qualified:
+                    tag.update(_tag_from_name(str(qualified), index, period['PeriodType']))
+                tag.setdefault('Taxonomy', 'us-gaap')
+                tag.setdefault('SelectionLogic', 'Prefer this tag when it is reported.')
+                tag.setdefault('TagDescription', tag.get('TagName') or 'XBRL tag')
+                tag.setdefault('HeuristicPriority', index)
+                tag.setdefault('PeriodType', period['PeriodType'])
+                tag.setdefault('FinancialStatement', 'BalanceSheet' if tag.get('PeriodType') == 'Instant' else 'IncomeStatement')
+                tags.append(tag)
+            used = set()
+            for index, tag in enumerate(tags, start=1):
+                priority = tag.get('HeuristicPriority')
+                if not isinstance(priority, int) or priority < 1 or priority in used:
+                    priority = index
+                    while priority in used:
+                        priority += 1
+                    tag['HeuristicPriority'] = priority
+                used.add(tag['HeuristicPriority'])
+            component['AlternativeTags'] = tags
+            components.append(component)
+        finding['CalculationComponents'] = components
+        if isinstance(finding.get('CalculationLogic'), dict) and not finding['CalculationLogic'].get('RequiredQuarters'):
+            quarters = [component['TimePeriodRequirement'].get('NumberOfQuarters') or 4 for component in components]
+            finding['CalculationLogic']['RequiredQuarters'] = max(quarters) if quarters else 4
+        findings.append(finding)
+    payload['XBRLFindings'] = findings
     return json.dumps(payload, ensure_ascii=False)
 
 

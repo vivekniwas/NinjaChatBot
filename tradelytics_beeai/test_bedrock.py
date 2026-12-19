@@ -25,6 +25,10 @@ class BedrockTests(unittest.IsolatedAsyncioTestCase):
         text = extract_json_text('```json\n{"answer": "ok"}\n```')
         self.assertEqual(json.loads(text), {"answer": "ok"})
 
+    def test_extracts_json_with_trailing_comma(self):
+        text = extract_json_text('{"answer": "ok",}')
+        self.assertEqual(json.loads(text), {"answer": "ok"})
+
     async def test_generate_waits_for_converse(self):
         class FakeClient:
             def converse(self, **request):

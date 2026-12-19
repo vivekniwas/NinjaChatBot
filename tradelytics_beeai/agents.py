@@ -12,7 +12,7 @@ from pydantic import BaseModel, TypeAdapter
 from llm import create_model
 from diagnostics import emit
 from local_tools import call_tool, native_tools
-from inquiry_context import apply_remaining_context
+from inquiry_context import apply_remaining_context, reconcile_inquiry_filters, resolve_metric_phrase
 
 from schemas import (
     UserInquiry, UserInquiryResponse, BeeAICoordinatorOutput,
@@ -23,7 +23,7 @@ from schemas import (
     ResponseStatus, XBRLResolverAgentInput, XBRLResolverAgentOutput, XBRLFinding,
     MetricDefinitionValidationResult, SaveXBRLFindingsInput, SaveXBRLFindingsOutput,
     InstrumentSearchAgentInput, InstrumentSearchAgentOutput, InstrumentSearchQuery,
-    InstrumentSearchResult, ComparisonCriteria,
+    InstrumentSearchResult, ComparisonCriteria, XBRLPeriodType, XBRLTagSearchInput,
 )
 
 LOG = logging.getLogger(__name__)
@@ -33,7 +33,7 @@ COORDINATOR_PROMPT = """
 Ensure the User Inquiry has at least one Ranking Criteria from the available rankings specified and ensure that any Metrics and Sectors mentioned in User Query are available within Tradelytics.
 1. If there is no Ranking Criteria specified then generate an ErrorFinding for the user to provide at least one Ranking Criteria in the Inquiry. Else build a SearchFinding for the Ranking criteria.
 2. If the user inquiry has Sectors that cannot be matched with the ones available in Tradelytics, generate appropriate ErrorFinding for the user. Else build a SearchFinding for the Sectors.
-3. If the user inquiry has Metrics that cannot be matched with the ones available in Tradelytics, generate appropriate ErrorFinding and generate a MetricFinding with MetricName, Threshold, Criteria and call XBRLResolverAgent with an array of all MetricFindings. For all matched metrics build a SearchFinding.
+3. If the user inquiry has Metrics that cannot be matched with the ones available in Tradelytics, generate appropriate ErrorFinding and generate a MetricFinding with MetricName, Threshold, Criteria and call XBRLResolverAgent with an array of all MetricFindings. For all matched metrics build a SearchFinding. Include every metric and every sector named in the inquiry, not only the first one.
 4. If there are any ErrorFindings summarize them all and return in the response to the user. For metric errors inform user of available metrics; for sector errors inform user of available sectors; for ranking errors inform user of available ranking types.
 5. If there are no ErrorFindings pass all SearchFindings to InstrumentSearchAgent.
 6. If the user inquiry names a portfolio type (see AvailablePortfolioTypes, e.g. Growth, Value, Quality), set PortfolioType to it; otherwise use the default (Balanced). It decides which Fundamental rating is used.
@@ -132,7 +132,10 @@ def validate_findings(analysis: BeeAICoordinatorOutput, ref: TradelyticsReferenc
                 f.SectorIds = [sectors[s].SectorId for s in f.SectorNames]
         elif isinstance(f, MetricSearchFinding):
             m = metrics.get(f.MetricId)
-            if not m or (f.MetricName, f.ColumnName, f.Unit) != (m.MetricName, m.ColumnName, m.Unit) or (f.Period is not None and f.Period != m.DefaultTimePeriod):
+            if not m:
+                if not any(item.MetricName.casefold() == f.MetricName.casefold() for item in analysis.MetricFindings):
+                    analysis.MetricFindings.append(MetricFinding(MetricName=f.MetricName, Criteria=f.Criteria, Threshold=f.Threshold, UpperThreshold=f.UpperThreshold, OriginalUserText=f.MetricName))
+            elif (f.MetricName, f.ColumnName, f.Unit) != (m.MetricName, m.ColumnName, m.Unit) or (f.Period is not None and f.Period != m.DefaultTimePeriod):
                 error = ErrorFinding(Type=FindingType.METRIC, Code=ErrorCode.UNKNOWN_METRIC, RequestedValue=f.MetricName, ErrorMessage='Metric, unit, period or column does not match an available catalog entry.')
         if error:
             analysis.ErrorFindings.append(error)
@@ -186,7 +189,12 @@ class BeeAICoordinator(AgentBase):
             ref = await catalog()
             analysis = bind_inquiry_id(await self.reason({'UserInquiry': wire(inquiry), 'ReferenceData': wire(ref)}, BeeAICoordinatorOutput), inquiry.InquiryId)
             plan = apply_remaining_context(inquiry.InquiryText, analysis, ref)
+            reconcile_inquiry_filters(inquiry.InquiryText, analysis, ref)
             validate_findings(analysis, ref)
+            analysis.ErrorFindings = [
+                error for error in analysis.ErrorFindings
+                if not (error.Code == ErrorCode.UNKNOWN_METRIC and error.RequestedValue and resolve_metric_phrase(error.RequestedValue, ref))
+            ]
             resolved, saved = [], []
             xbrl_findings, save_results = [], []
             requested_metrics = list(analysis.MetricFindings)
@@ -214,7 +222,7 @@ class BeeAICoordinator(AgentBase):
                     messages.append(unavailable_metric_message(requested_metrics, xbrl_findings, save_results))
                 else:
                     messages.append('Please refine your inquiry.')
-                messages.extend(e.ErrorMessage for e in analysis.ErrorFindings if e.Code != ErrorCode.UNKNOWN_METRIC)
+                messages.extend(e.ErrorMessage for e in analysis.ErrorFindings if not (requested_metrics and e.Code == ErrorCode.UNKNOWN_METRIC))
                 if FindingType.SECTOR in types:
                     messages.append('Available sectors: ' + ', '.join(available_sectors))
                 if FindingType.RANKING in types or not analysis.HasRankingCriteria:
@@ -232,6 +240,41 @@ class BeeAICoordinator(AgentBase):
             return UserInquiryResponse(**base, Status=ResponseStatus.SYSTEM_ERROR, ResponseMessage='The inquiry could not be completed. Check service configuration and logs.', ErrorFindings=[ErrorFinding(Type=FindingType.SYSTEM, Code=ErrorCode.SEARCH_FAILED, ErrorMessage='Coordinator or dependent service failed.')])
 
 
+TAG_ALIASES = {
+    'revenue': 'revenues',
+    'salesrevenuenet': 'revenues',
+    'costofgoodssold': 'costofrevenue',
+    'cogs': 'costofrevenue',
+}
+
+
+async def repair_xbrl_tags(finding: XBRLFinding) -> None:
+    """Replace unknown model tag names with the closest taxonomy tag before validation."""
+    for component in finding.CalculationComponents:
+        for tag in component.AlternativeTags:
+            known = await call_tool('GetXBRLTagDefinition', {'Taxonomy': tag.Taxonomy, 'TagName': tag.TagName})
+            if known is None:
+                alias = TAG_ALIASES.get(tag.TagName.casefold())
+                if alias:
+                    known = await call_tool('GetXBRLTagDefinition', {'Taxonomy': tag.Taxonomy, 'TagName': alias})
+            if known is None:
+                concept = component.ComponentName or tag.TagDescription or tag.TagName
+                matches = await call_tool('SearchXBRLTags', {'request': wire(XBRLTagSearchInput(FinancialConcept=concept, Taxonomy=tag.Taxonomy, Limit=5))})
+                known = matches[0] if matches else None
+            if not known:
+                continue
+            tag.Taxonomy = known['Taxonomy']
+            tag.TagName = known['TagName']
+            allowed_periods = known.get('AllowedPeriodTypes') or [known['PeriodType']]
+            if tag.PeriodType.value not in allowed_periods:
+                tag.PeriodType = XBRLPeriodType(known['PeriodType'])
+            allowed_units = [unit.casefold() for unit in (known.get('AllowedUnits') or [known['ExpectedUnit']])]
+            if tag.ExpectedUnit.casefold() not in allowed_units:
+                tag.ExpectedUnit = known['ExpectedUnit']
+            if component.TimePeriodRequirement.PeriodType != tag.PeriodType:
+                component.TimePeriodRequirement.PeriodType = tag.PeriodType
+
+
 class XBRLResolverAgent(AgentBase):
     prompt = XBRL_PROMPT
     allowed_tools = {'SearchXBRLTags', 'GetXBRLTagDefinition', 'GetXBRLTagCoverage', 'GetXBRLFactsSample'}
@@ -242,11 +285,16 @@ class XBRLResolverAgent(AgentBase):
         accepted, errors, seen = [], list(draft.ErrorFindings), set()
         for finding in draft.XBRLFindings:
             original = expected.get(finding.SourceMetricFindingId)
+            if original is None and len(expected) == 1:
+                original = next(iter(expected.values()))
+                finding.SourceMetricFindingId = original.FindingId
+                finding.MetricName = original.MetricName
             if not original or original.FindingId in seen or original.MetricName.casefold() != finding.MetricName.casefold():
                 continue
             seen.add(original.FindingId)
             finding.Status = MetricResolutionStatus.PENDING_VALIDATION
             try:
+                await repair_xbrl_tags(finding)
                 validation = MetricDefinitionValidationResult.model_validate(await call_tool('ValidateMetricDefinition', {'finding': wire(finding)}))
                 if not validation.IsValid:
                     raise ValueError('; '.join(validation.Errors))

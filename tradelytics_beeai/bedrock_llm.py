@@ -2,6 +2,7 @@
 import asyncio
 import json
 import os
+import re
 import time
 from dataclasses import dataclass
 
@@ -25,7 +26,7 @@ class BedrockSettings:
         settings = cls(
             region.strip(),
             model_id.strip(),
-            int(os.getenv("BEDROCK_MAX_TOKENS", os.getenv("LLM_MAX_TOKENS", "2048"))),
+            int(os.getenv("BEDROCK_MAX_TOKENS", os.getenv("LLM_MAX_TOKENS", "4096"))),
             float(os.getenv("BEDROCK_TIMEOUT_SECONDS", os.getenv("LLM_TIMEOUT_SECONDS", "120"))),
             int(os.getenv("LLM_MAX_ITERATIONS", "6")),
         )
@@ -74,6 +75,7 @@ def extract_json_text(text):
         if lines and lines[-1].strip().startswith(_FENCE):
             lines = lines[:-1]
         raw = "\n".join(lines).strip()
+    raw = re.sub(r",\s*([}\]])", r"\1", raw)
     try:
         parsed = json.loads(raw)
     except json.JSONDecodeError:
@@ -81,7 +83,7 @@ def extract_json_text(text):
         end = raw.rfind("}")
         if start < 0 or end <= start:
             raise ValueError("Bedrock response was not a JSON object") from None
-        parsed = json.loads(raw[start : end + 1])
+        parsed = json.loads(re.sub(r",\s*([}\]])", r"\1", raw[start : end + 1]))
     if not isinstance(parsed, dict):
         raise ValueError("Bedrock response was not a JSON object")
     return json.dumps(parsed, ensure_ascii=False)
