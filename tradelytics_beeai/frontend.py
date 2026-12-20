@@ -249,6 +249,13 @@ def apply_dashboard_theme():
             background: #162334 !important;
             border-color: #162334 !important;
         }
+        [data-testid="stFormSubmitButton"] button:disabled,
+        [data-testid="stFormSubmitButton"] button:disabled p,
+        [data-testid="stFormSubmitButton"] button:disabled span {
+            opacity: 0.55;
+            cursor: not-allowed !important;
+            color: #ffffff !important;
+        }
         .metric-guide-list, .metric-guide-list li { color: var(--tn-ink) !important; }
         </style>
         """,
@@ -378,6 +385,15 @@ if 'session_id' not in st.session_state:
     st.session_state.previous_id=None
     st.session_state.response=None
     st.session_state.events=[]
+    st.session_state.searching=False
+    st.session_state.pending_text=None
+    st.session_state.pending_show_results=False
+    st.session_state.search_error=None
+if 'searching' not in st.session_state:
+    st.session_state.searching=False
+    st.session_state.pending_text=None
+    st.session_state.pending_show_results=False
+    st.session_state.search_error=None
 
 left, right = st.columns([1, 1.35], gap='large')
 with right:
@@ -388,32 +404,46 @@ with left:
     with st.form('inquiry_form'):
         text=st.text_area('Instrument inquiry',height=180,placeholder=example)
         show_results=st.checkbox('Show tool results in diagnostic trace',value=False)
-        submitted=st.form_submit_button('Submit inquiry')
-    if submitted:
-        st.session_state.response=None
-        st.session_state.events=[]
+        submitted=st.form_submit_button('Submit inquiry', disabled=st.session_state.searching)
+    if submitted and not st.session_state.searching:
         if not text.strip():
             st.warning('Please enter an inquiry.')
         else:
-            try:
-                inquiry=UserInquiry(SessionId=st.session_state.session_id,PreviousInquiryId=st.session_state.previous_id,InquiryText=text)
-                with st.status('Processing inquiry...',expanded=True) as status:
-                    live=st.empty()
-                    def progress(event):
-                        if not show_results:
-                            event={k:v for k,v in event.items() if k!='result'}
-                        st.session_state.events.append(event)
-                        status.update(label=f"{event['elapsed']}s — {event['message']}")
-                        live.code('\n'.join(f"{e['elapsed']:>6}s  {e['message']}" + (f" ({e['chunks']} chunks)" if 'chunks' in e else '') for e in st.session_state.events[-20:]),language=None)
-                    st.session_state.response=submit(inquiry,progress)
-                    st.session_state.previous_id=inquiry.InquiryId
-                    failed=st.session_state.response.Status.value == 'SystemError'
-                    # Also catch the explicit error event regardless of enum spelling.
-                    failed=failed or any('Coordinator failed' in e['message'] for e in st.session_state.events)
-                    status.update(label='Inquiry failed' if failed else 'Inquiry finished',state='error' if failed else 'complete')
-            except Exception as exc:
-                logging.exception('Inquiry failed')
-                st.error(f'Unable to complete inquiry: {type(exc).__name__}: {exc}')
+            st.session_state.pending_text=text
+            st.session_state.pending_show_results=show_results
+            st.session_state.response=None
+            st.session_state.events=[]
+            st.session_state.search_error=None
+            st.session_state.searching=True
+            st.rerun()
+    if st.session_state.searching:
+        text=st.session_state.pending_text or ''
+        show_results=st.session_state.pending_show_results
+        try:
+            inquiry=UserInquiry(SessionId=st.session_state.session_id,PreviousInquiryId=st.session_state.previous_id,InquiryText=text)
+            with st.status('Processing inquiry...',expanded=True) as status:
+                live=st.empty()
+                def progress(event):
+                    if not show_results:
+                        event={k:v for k,v in event.items() if k!='result'}
+                    st.session_state.events.append(event)
+                    status.update(label=f"{event['elapsed']}s — {event['message']}")
+                    live.code('\n'.join(f"{e['elapsed']:>6}s  {e['message']}" + (f" ({e['chunks']} chunks)" if 'chunks' in e else '') for e in st.session_state.events[-20:]),language=None)
+                st.session_state.response=submit(inquiry,progress)
+                st.session_state.previous_id=inquiry.InquiryId
+                failed=st.session_state.response.Status.value == 'SystemError'
+                # Also catch the explicit error event regardless of enum spelling.
+                failed=failed or any('Coordinator failed' in e['message'] for e in st.session_state.events)
+                status.update(label='Inquiry failed' if failed else 'Inquiry finished',state='error' if failed else 'complete')
+        except Exception as exc:
+            logging.exception('Inquiry failed')
+            st.session_state.search_error=f'Unable to complete inquiry: {type(exc).__name__}: {exc}'
+        finally:
+            st.session_state.searching=False
+            st.session_state.pending_text=None
+        st.rerun()
+    if st.session_state.search_error:
+        st.error(st.session_state.search_error)
     response=st.session_state.response
     if response is not None:
         st.subheader('Response Message')
