@@ -235,6 +235,16 @@ def apply_dashboard_theme():
             border-radius: 4px !important;
             font-weight: 700 !important;
         }
+        .stButton button p, .stButton button span, .stButton [data-testid="stMarkdownContainer"],
+        .stButton [data-testid="stMarkdownContainer"] p,
+        [data-testid="stFormSubmitButton"] button p, [data-testid="stFormSubmitButton"] button span,
+        [data-testid="stFormSubmitButton"] [data-testid="stMarkdownContainer"],
+        [data-testid="stFormSubmitButton"] [data-testid="stMarkdownContainer"] p,
+        [data-testid="stLinkButton"] a, [data-testid="stLinkButton"] a p, [data-testid="stLinkButton"] a span,
+        [data-testid="stLinkButton"] [data-testid="stMarkdownContainer"],
+        [data-testid="stLinkButton"] [data-testid="stMarkdownContainer"] p {
+            color: #ffffff !important;
+        }
         .stButton button:hover, [data-testid="stFormSubmitButton"] button:hover {
             background: #162334 !important;
             border-color: #162334 !important;
@@ -377,7 +387,7 @@ with left:
              else 'Find Information Technology stocks with Exceptional Fundamental outlook and revenue growth above 20%.')
     with st.form('inquiry_form'):
         text=st.text_area('Instrument inquiry',height=180,placeholder=example)
-        show_results=st.checkbox('Show tool results in diagnostic trace (may contain sensitive data)',value=False)
+        show_results=st.checkbox('Show tool results in diagnostic trace',value=False)
         submitted=st.form_submit_button('Submit inquiry')
     if submitted:
         st.session_state.response=None
