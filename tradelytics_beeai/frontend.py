@@ -1,5 +1,6 @@
 """Streamlit UI: direct coordinator invocation and per-query live diagnostics."""
 import asyncio
+import html
 import json
 import logging
 import os
@@ -35,9 +36,10 @@ def submit(inquiry: UserInquiry, on_progress=None) -> UserInquiryResponse:
 @st.cache_data(ttl=1800, show_spinner=False)
 def load_guide_catalog(demo: bool):
     """Load the same sector, ranking, and portfolio catalogs the search uses."""
-    from tools import GetAvailableSectors, GetPortfolioTypes, GetRankingDefinitions
+    from tools import GetAvailableMetrics, GetAvailableSectors, GetPortfolioTypes, GetRankingDefinitions
     return {
         'sectors': json.loads(GetAvailableSectors()),
+        'metrics': json.loads(GetAvailableMetrics()),
         'rankings': json.loads(GetRankingDefinitions()),
         'portfolios': json.loads(GetPortfolioTypes()),
         'demo': demo,
@@ -67,6 +69,32 @@ def star_scale(rankings):
         if ranking.get('ColumnName', '').endswith('Rank') and ranking.get('MinimumRank') is not None:
             return ranking.get('MinimumRank'), ranking.get('MaximumRank')
     return None, None
+
+
+def searchable_metric_labels(metrics):
+    """Available metrics for the search guide. Trend metrics are listed by alias."""
+    labels = []
+    for metric in metrics or []:
+        if metric.get('Availability') != 'Available':
+            continue
+        name = (metric.get('MetricName') or '').strip()
+        aliases = [alias.strip() for alias in metric.get('Aliases') or [] if alias and alias.strip()]
+        is_trend = metric.get('DefaultTimePeriod') == 'MultiQuarter' or 'Growth Trend' in name
+        chosen = aliases if is_trend and aliases else ([name] if name else [])
+        for label in chosen:
+            if label not in labels:
+                labels.append(label)
+    return labels
+
+
+def render_metric_list(labels):
+    items = ''.join(f'<li>{html.escape(label)}</li>' for label in labels)
+    st.markdown(
+        '<ul class="metric-guide-list" style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));column-gap:1.25rem;row-gap:0.15rem;'
+        'margin:0.25rem 0 0.75rem 1.1rem;padding:0;list-style-position:outside;">'
+        + items + '</ul>',
+        unsafe_allow_html=True,
+    )
 
 
 def sample_sectors(sectors):
@@ -112,6 +140,110 @@ def sample_questions(catalog):
         f'Find {second} stocks with Exceptional Fundamental outlook and Net Margin greater than 15%.',
         f'Find {third} stocks with Good Fundamental outlook and Debt to Equity less than 1.',
     ]
+
+
+def apply_dashboard_theme():
+    """Use the same light Tradelytics palette as the portfolios dashboard."""
+    st.markdown(
+        """
+        <style>
+        @import url("https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700&display=swap");
+        :root {
+            --tn-ink: #1a2433;
+            --tn-navy: #202f42;
+            --tn-muted: #5b677a;
+            --tn-gold: #f0b135;
+            --tn-bg: #f8f9fa;
+            --tn-panel: #ffffff;
+            --tn-border: #e9ecef;
+            --tn-border-strong: #dee2e6;
+            --tn-soft: #f1f3f5;
+        }
+        html, body, .stApp, [data-testid="stAppViewContainer"], [data-testid="stHeader"] {
+            background: var(--tn-bg) !important;
+            color: var(--tn-ink) !important;
+            font-family: Inter, ui-sans-serif, system-ui, sans-serif;
+        }
+        [data-testid="stHeader"] {
+            background: var(--tn-panel) !important;
+            border-bottom: 1px solid var(--tn-border);
+        }
+        [data-testid="stToolbar"] { background: transparent !important; }
+        .block-container { padding-top: 4.6rem; }
+        h1, h2, h3, h4, .stMarkdown h1, .stMarkdown h2, .stMarkdown h3, .stMarkdown h4 {
+            color: var(--tn-navy) !important;
+            font-family: Georgia, "Times New Roman", serif;
+        }
+        h4, .stMarkdown h4 {
+            border-bottom: none;
+        }
+        h4::after, .stMarkdown h4::after {
+            content: "";
+            display: block;
+            width: 48px;
+            height: 2px;
+            margin-top: 8px;
+            background: var(--tn-gold);
+        }
+        p, li, label, .stCaption, [data-testid="stCaptionContainer"], [data-testid="stMarkdownContainer"] {
+            color: var(--tn-ink) !important;
+        }
+        .search-bot-header {
+            margin: 0 0 1.1rem 0;
+            padding: 14px 16px 12px 16px;
+            background:
+                linear-gradient(90deg, rgba(255,255,255,0.96) 0%, rgba(255,250,240,0.95) 70%, rgba(255,244,220,0.98) 100%);
+            border-bottom: 1px solid var(--tn-border);
+        }
+        .search-bot-eyebrow {
+            display: flex;
+            align-items: center;
+            gap: 12px;
+            color: var(--tn-navy);
+            font-family: Inter, ui-sans-serif, system-ui, sans-serif;
+            font-size: 11px;
+            font-weight: 700;
+            letter-spacing: 4.4px;
+            text-transform: uppercase;
+        }
+        .search-bot-eyebrow-rule {
+            display: block;
+            width: 32px;
+            height: 1px;
+            background: var(--tn-gold);
+        }
+        .search-bot-subtitle {
+            margin: 10px 0 0 44px;
+            color: var(--tn-muted);
+            font-size: 14px;
+            font-weight: 600;
+        }
+        [data-testid="stForm"], [data-testid="stExpander"], [data-testid="stStatusWidget"] {
+            background: var(--tn-panel);
+            border: 1px solid var(--tn-border);
+            border-radius: 4px;
+        }
+        textarea, input, [data-baseweb="textarea"], [data-baseweb="input"] {
+            background: var(--tn-soft) !important;
+            color: var(--tn-ink) !important;
+            border-color: var(--tn-border-strong) !important;
+        }
+        .stButton button, [data-testid="stFormSubmitButton"] button, [data-testid="stLinkButton"] a {
+            background: var(--tn-navy) !important;
+            color: #ffffff !important;
+            border: 1px solid var(--tn-navy) !important;
+            border-radius: 4px !important;
+            font-weight: 700 !important;
+        }
+        .stButton button:hover, [data-testid="stFormSubmitButton"] button:hover {
+            background: #162334 !important;
+            border-color: #162334 !important;
+        }
+        .metric-guide-list, .metric-guide-list li { color: var(--tn-ink) !important; }
+        </style>
+        """,
+        unsafe_allow_html=True,
+    )
 
 
 def render_how_to():
@@ -192,11 +324,20 @@ def render_how_to():
 
     st.markdown('#### Metrics')
     st.markdown(
-        'For the list of metrics under Fundamental Assessment that can be searched, open the '
-        f'[Tradelytics Help Center]({HELP_CENTER_URL}). '
+        'For best results, choose metric names from this list. '
         'Include the metric name and a threshold, for example Revenue YoY Growth above 20% '
         'or Free Cash Flow greater than 0. Growth thresholds can be written as a percent. '
-        'To rank the matches, ask for the top N by a metric, for example top 10 by Free Cash Flow. '
+        'To rank the matches, ask for the top N by a metric, for example top 10 by Free Cash Flow.'
+    )
+    metric_labels = searchable_metric_labels(catalog['metrics']) if catalog else []
+    if metric_labels:
+        render_metric_list(metric_labels)
+    else:
+        st.markdown(
+            'The live metric list could not be loaded for this page. '
+            f'Open the [Tradelytics Help Center]({HELP_CENTER_URL}) for Fundamental Assessment metrics.'
+        )
+    st.markdown(
         'If a requested metric is not available yet, the search identifies the XBRL tags and calculation logic, '
         'saves that definition, and shows that the metric will be calculated soon.'
     )
@@ -213,15 +354,22 @@ def render_how_to():
 
 
 st.set_page_config(page_title='Tradelytics Search Bot', layout='wide')
-st.title('Tradelytics Search Bot')
-st.caption('Inference provider: '+os.getenv('LLM_PROVIDER','embedded')+' | Native Python tools')
+apply_dashboard_theme()
+st.markdown(
+    '<div class="search-bot-header">'
+    '<div class="search-bot-eyebrow"><span class="search-bot-eyebrow-rule"></span>Tradelytics Search Bot</div>'
+    '<div class="search-bot-subtitle">Inference provider: '
+    + html.escape(os.getenv('LLM_PROVIDER', 'embedded'))
+    + ' | Native Python tools</div></div>',
+    unsafe_allow_html=True,
+)
 if 'session_id' not in st.session_state:
     st.session_state.session_id=str(uuid.uuid4())
     st.session_state.previous_id=None
     st.session_state.response=None
     st.session_state.events=[]
 
-left, right = st.columns([1.15, 1], gap='large')
+left, right = st.columns([1, 1.35], gap='large')
 with right:
     render_how_to()
 with left:
