@@ -189,14 +189,24 @@ def normalize_coordinator_json(raw: str) -> str:
     portfolio = payload.get('PortfolioType')
     if isinstance(portfolio, str) and portfolio.casefold() in PORTFOLIO_ALIASES:
         payload['PortfolioType'] = PORTFOLIO_ALIASES[portfolio.casefold()]
+    kept = []
     for finding in payload.get('SearchFindings') or []:
         if not isinstance(finding, dict):
+            continue
+        if str(finding.get('Type') or '').casefold() in {'portfoliotype', 'portfolio'}:
+            named = finding.get('PortfolioType') or finding.get('Threshold') or finding.get('Value')
+            if isinstance(named, str) and named.casefold() in PORTFOLIO_ALIASES:
+                payload['PortfolioType'] = PORTFOLIO_ALIASES[named.casefold()]
+            continue
+        if finding.get('Type') not in {'Ranking', 'Sector', 'Metric', 'Instrument'}:
             continue
         criteria = finding.get('Criteria')
         if isinstance(criteria, str):
             mapped = CRITERIA_ALIASES.get(criteria.strip().casefold())
             if mapped:
                 finding['Criteria'] = mapped
+        kept.append(finding)
+    payload['SearchFindings'] = kept
     return json.dumps(payload, ensure_ascii=False)
 
 
@@ -261,7 +271,12 @@ def reconcile_inquiry_filters(text: str, analysis: BeeAICoordinatorOutput, ref: 
     analysis.MetricFindings = kept_metric_findings
     analysis.SearchFindings.extend(promoted)
 
-    present_ids = {finding.MetricId for finding in analysis.SearchFindings if isinstance(finding, MetricSearchFinding)}
+    present_ids = set()
+    for finding in analysis.SearchFindings:
+        if not isinstance(finding, MetricSearchFinding):
+            continue
+        resolved = resolve_metric_phrase(finding.MetricName, ref)
+        present_ids.add(resolved.MetricId if resolved is not None else finding.MetricId)
     present_unknown = {finding.MetricName.casefold() for finding in analysis.MetricFindings}
     for match in CONDITION_PATTERN.finditer(text):
         phrase = metric_phrase_before(text, match.start())

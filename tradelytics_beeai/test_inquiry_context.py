@@ -35,6 +35,13 @@ def test_equals_criteria_from_the_model_is_accepted():
     assert parsed.SearchFindings[0].Criteria == '='
 
 
+def test_portfolio_type_finding_is_moved_off_search_findings():
+    raw = normalize_coordinator_json('{"InquiryId":"q1","SearchFindings":[{"Type":"Ranking","Ranking":"Fundamental","ColumnName":"FundamentalOutlook","Criteria":"=","Threshold":"Exceptional"},{"Type":"PortfolioType","PortfolioType":"Growth"}]}')
+    parsed = BeeAICoordinatorOutput.model_validate_json(raw)
+    assert parsed.PortfolioType == PortfolioType.GROWTH
+    assert [finding.Type for finding in parsed.SearchFindings] == ['Ranking']
+
+
 def test_xbrl_output_gets_missing_tag_selection_logic():
     raw = normalize_xbrl_json('{"InquiryId":"q1","ResponseMessage":"ok","XBRLFindings":[{"SourceMetricFindingId":"m1","MetricName":"Net Margin","MetricDescription":"margin","ResolutionConfidence":0.7,"CalculationComponents":[{"ComponentName":"Revenue","VariableName":"revenue","AlternativeTags":[{"TagName":"Revenues","HeuristicPriority":1,"FinancialStatement":"IncomeStatement","PeriodType":"Duration"}],"TimePeriodRequirement":{"Period":"TTM","NumberOfQuarters":4,"PeriodType":"Duration","Aggregation":"Sum"}}],"CalculationLogic":{"Formula":"revenue","RequiredQuarters":4,"OutputUnit":"Currency"}}]}')
     payload = __import__('json').loads(raw)

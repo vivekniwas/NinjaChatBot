@@ -133,9 +133,14 @@ def validate_findings(analysis: BeeAICoordinatorOutput, ref: TradelyticsReferenc
         elif isinstance(f, MetricSearchFinding):
             m = metrics.get(f.MetricId)
             if not m:
+                m = resolve_metric_phrase(f.MetricName, ref) or next((item for item in metrics.values() if item.ColumnName.casefold() == f.ColumnName.casefold()), None)
+                if m:
+                    f.MetricId, f.MetricName, f.ColumnName, f.Unit, f.Period = m.MetricId, m.MetricName, m.ColumnName, m.Unit, m.DefaultTimePeriod
+            if not m:
                 if not any(item.MetricName.casefold() == f.MetricName.casefold() for item in analysis.MetricFindings):
                     analysis.MetricFindings.append(MetricFinding(MetricName=f.MetricName, Criteria=f.Criteria, Threshold=f.Threshold, UpperThreshold=f.UpperThreshold, OriginalUserText=f.MetricName))
-            elif (f.MetricName, f.ColumnName, f.Unit) != (m.MetricName, m.ColumnName, m.Unit) or (f.Period is not None and f.Period != m.DefaultTimePeriod):
+                continue
+            if (f.MetricName, f.ColumnName, f.Unit) != (m.MetricName, m.ColumnName, m.Unit) or (f.Period is not None and f.Period != m.DefaultTimePeriod):
                 error = ErrorFinding(Type=FindingType.METRIC, Code=ErrorCode.UNKNOWN_METRIC, RequestedValue=f.MetricName, ErrorMessage='Metric, unit, period or column does not match an available catalog entry.')
         if error:
             analysis.ErrorFindings.append(error)
