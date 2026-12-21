@@ -110,4 +110,52 @@ def build_catalog() -> list[MetricDefinition]:
     return catalog
 
 
-METRIC_CATALOG = build_catalog()
+# Technical metrics: ninja_trader_portfolio_constituents_current_performance_table, one row per instrument.
+# All cover the last 90 days (performanceduration). Units come from the calculation views
+# (ninja_trader_*_current_duration_calculation and ninja_trader_historical_trend).
+PERFORMANCE_TABLE = 'ninja_trader_portfolio_constituents_current_performance_table'
+PERCENT = 'Percent'                      # -8.1 = -8.1%
+RATIO = 'Ratio'
+NUMBER = 'Number'
+INDEX = 'Index'
+PRICE_PER_10_DAYS = 'PricePer10Days'
+
+# Column, display name, description, unit, aliases.
+TECHNICAL_METRICS = [
+    ('Beta', 'Beta', 'How strongly the price moves with the benchmark over the last 90 days (1 = moves with it).',
+     NUMBER, ['Market Beta']),
+    ('RSI', 'RSI', 'Relative Strength Index, 0 to 100. Above 70 is often read as overbought, below 30 as oversold.',
+     INDEX, ['Relative Strength Index']),
+    ('PctReturn', 'Return (90 days)', 'Price return over the last 90 days, in percent: -8.1 means -8.1%.',
+     PERCENT, ['Return', 'Price Return', '90 Day Return']),
+    ('MaxFall', 'Maximum Fall (90 days)', 'Largest fall over the last 90 days, in percent: -18 means -18%.',
+     PERCENT, ['Max Fall', 'Maximum Drawdown', 'Max Drawdown', 'Drawdown']),
+    ('JensensAlpha', "Jensen's Alpha", 'Average return above what the benchmark and beta predict (CAPM) over the last 90 days, '
+     'in percent: -3.8 means -3.8%.', PERCENT, ['Jensens Alpha', 'Alpha']),
+    ('DurationAvgReturn', 'Average Return (90 days)', 'Average of the daily return-to-date values over the last 90 days, '
+     'as a fraction: 0.05 means 5%.', FRACTION, ['Average Return', 'Avg Return']),
+    ('SharpeRatio', 'Sharpe Ratio', 'Return above the risk-free rate per unit of volatility over the last 90 days (not annualised).',
+     RATIO, ['Sharpe']),
+    ('TrackingError', 'Tracking Error', 'How much the return above the benchmark varies over the last 90 days, '
+     'as a fraction: 0.05 means 5%.', FRACTION, ['TE']),
+    ('InformationRatio', 'Information Ratio', "Jensen's Alpha divided by Tracking Error (alpha / 100 / tracking error). "
+     'Empty when the tracking error is 0.', RATIO, ['IR']),
+    ('MarginalVaR', 'Marginal VaR (95%)', '95% value at risk of the return over the last 90 days (1.96 x standard deviation), '
+     'as a fraction: 0.18 means 18%.', FRACTION, ['VaR', 'Value at Risk', 'Marginal VaR']),
+    ('AvgVolume', 'Average Volume', 'Average daily trading volume over the last 90 days, in shares.',
+     SHARES, ['Volume']),
+    ('Slope', 'Price Trend Slope', 'Trend of the closing price over the last 90 days: price change per 10 days. '
+     'Positive means rising. Not comparable between stocks with very different prices.', PRICE_PER_10_DAYS, ['Trend', 'Price Trend']),
+]
+
+
+def build_technical_catalog() -> list[MetricDefinition]:
+    return [MetricDefinition(MetricId=column, MetricName=name, Description=description, ColumnName=column, Unit=unit,
+                             Aliases=[a for a in dict.fromkeys(aliases) if a.casefold() != name.casefold()],
+                             Category=MetricCategory.TECHNICAL)
+            for column, name, description, unit, aliases in TECHNICAL_METRICS]
+
+
+FUNDAMENTAL_CATALOG = build_catalog()
+TECHNICAL_CATALOG = build_technical_catalog()
+METRIC_CATALOG = FUNDAMENTAL_CATALOG + TECHNICAL_CATALOG

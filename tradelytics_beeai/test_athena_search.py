@@ -61,6 +61,15 @@ def test_compiled_query_has_instrument_type_and_etf_rule(athena):
     assert query.SQLQuery.endswith('LIMIT 100 OFFSET 0')
 
 
+def test_etf_exception_only_for_fundamental_metrics(athena):
+    request = InstrumentSearchAgentInput(InquiryId='q', SearchFindings=[
+        {'Type': 'Ranking', 'Ranking': 'Technical', 'ColumnName': 'TechnicalRank', 'Criteria': '>=', 'Threshold': 4},
+        metric_finding('SharpeRatio', '>', 1), metric_finding('Revenue', '>', 1e9)])
+    sql = tools.compile_query(request).SQLQuery
+    assert '"SharpeRatio" > ?' in sql and '("InstrumentType" = \'ETF\' OR "SharpeRatio"' not in sql
+    assert '("InstrumentType" = \'ETF\' OR "Revenue" > ?)' in sql
+
+
 def test_search_sql_shape_and_row_mapping(athena, monkeypatch):
     calls = []
 
@@ -128,7 +137,7 @@ def test_search_sql_runs_correctly_on_sample_data(athena, monkeypatch):
     today = date.today()
     recent, older, stale = today - timedelta(days=60), today - timedelta(days=400), today - timedelta(days=620)
     con = duckdb.connect()
-    con.execute('CREATE TABLE ninja_trader_approved_products_list (symbol VARCHAR, sector VARCHAR, industry VARCHAR, producttype VARCHAR)')
+    con.execute('CREATE TABLE ninja_trader_approved_products_list (symbol VARCHAR, sector VARCHAR, industry VARCHAR, producttype VARCHAR, investorid VARCHAR)')
     con.execute('CREATE TABLE ninja_trader_instrument_ranking (symbol VARCHAR, fundbalancedstars INT, fundgrowthstars INT, '
                 'fundvaluestars INT, fundqualitystars INT, techbalancedstars INT, techgrowthstars INT, techvaluestars INT, '
                 'techqualitystars INT, newsstars INT)')
@@ -137,7 +146,7 @@ def test_search_sql_runs_correctly_on_sample_data(athena, monkeypatch):
     products = [('AAA', 'Information Technology', 'Stock'), ('BBB', 'Technology', 'Stock'), ('CCC', 'Information Technology', 'Stock'),
                 ('DDD', 'Information Technology', 'ETF'), ('EEE', 'Energy', 'ETF'), ('FFF', 'Information Technology', 'Stock'),
                 ('GGG', 'Information Technology', 'Stock'), ('HHH', 'Information Technology', 'Stock'), ('III', 'Information Technology', 'Stock')]
-    con.executemany('INSERT INTO ninja_trader_approved_products_list VALUES (?, ?, NULL, ?)', products)
+    con.executemany("INSERT INTO ninja_trader_approved_products_list VALUES (?, ?, NULL, ?, '57')", products)
     # columns: balanced, growth, value, quality; III is not ranked
     ranks = [('AAA', 2, 5, 3, 3), ('BBB', 3, 4, 3, 3), ('CCC', 3, 4, 3, 3), ('DDD', 3, 5, 3, 3), ('EEE', 3, 5, 3, 3),
              ('FFF', 5, 3, 5, 5), ('GGG', 5, 1, 5, 5), ('HHH', 5, 5, 5, 5)]
@@ -197,3 +206,35 @@ def test_search_sql_runs_correctly_on_sample_data(athena, monkeypatch):
     qualitative = rank_search('QualitativeRank', 5)          # news stars ignore the portfolio type
     assert [r.Instrument for r in qualitative] == ['AAA'] and qualitative[0].QualitativeOutlook == RankingOutlook.EXCEPTIONAL
     assert [r.Instrument for r in rank_search('QualitativeRank', 5, portfolio='Value')] == ['AAA']
+
+    # Technical metrics from the performance table (one row per instrument and investor).
+    con.execute('CREATE TABLE ninja_trader_portfolio_constituents_current_performance_table (levelname VARCHAR, investorid VARCHAR, '
+                'beta DECIMAL(18,2), rsi DECIMAL(18,2), pctreturn DECIMAL(18,2), maxfall DECIMAL(18,2), alpha_benchmark DECIMAL(18,2), '
+                'durationavgreturn DECIMAL(18,2), sharp DECIMAL(18,2), trackingerror_benchmark DECIMAL(18,2), marginalvar DECIMAL(18,2), '
+                'avgvolume DECIMAL(18,2), slope DECIMAL(18,2))')
+    perf = [('AAA', '57', 1.1, 60, 12.5, -5, 2.0, 0.05, 1.2, 0.04, 0.1, 1000, 0.5),
+            ('AAA', '99', 1.0, 50, -40, -50, -9, -0.2, -5, 0.10, 0.3, 10, -1),    # another investor: ignored
+            ('DDD', '57', 1.37, 55, -6.04, -9, -1.32, -0.03, 0.5, 0.02, 0.2, 5000, -0.1),   # QQQ-like ETF
+            ('EEE', '57', 1.0, 45, -4.5, -8, 0.0, -0.02, -0.3, 0.00, 0.2, 9000, -0.2),      # tracks the benchmark
+            ('FFF', '57', 0.9, 40, 3, -4, 1.0, 0.01, 0.8, 0.05, 0.1, 200, 0.1)]
+    con.executemany('INSERT INTO ninja_trader_portfolio_constituents_current_performance_table VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)', perf)
+
+    def tech_search(findings, rank=1):
+        request = InstrumentSearchAgentInput(InquiryId='q3', PortfolioType='Growth', SearchFindings=[
+            {'Type': 'Ranking', 'Ranking': 'Fundamental', 'ColumnName': 'FundamentalRank', 'Criteria': '>=', 'Threshold': rank}, *findings])
+        return tools.AthenaRepository().search(tools.compile_query(request), request)
+
+    # Technical filters apply to ETFs too: EEE (ETF) has a negative Sharpe ratio and is left out.
+    result = tech_search([metric_finding('SharpeRatio', '>', 0), metric_finding('InformationRatio', '>', -1)])
+    assert [r.Instrument for r in result] == ['AAA', 'DDD', 'FFF']
+    ir = {r.Instrument: r.MetricValues['Information Ratio'] for r in result}
+    assert ir['AAA'] == pytest.approx(0.5) and ir['DDD'] == pytest.approx(-0.66) and ir['FFF'] == pytest.approx(0.2)
+    assert result[0].MetricValues['Sharpe Ratio'] == pytest.approx(1.2)          # investor 57's row, not 99's
+    # Information Ratio is empty when the tracking error is 0.
+    eee = tech_search([metric_finding('Beta', '>=', 1)])
+    assert {r.Instrument: r.MetricValues['Beta'] for r in eee}['EEE'] == pytest.approx(1.0)
+    assert tech_search([metric_finding('InformationRatio', '<', 100)], rank=5)[-1].Instrument == 'DDD'   # EEE (TE 0) not matched
+    # Fundamental and technical filters together: the ETF skips the fundamental filter only.
+    mixed = tech_search([metric_finding('SharpeRatio', '>', 0), metric_finding('Revenue_YoY_Growth', '>', 0.2),
+                         {'Type': 'Sector', 'SectorNames': ['Information Technology']}], rank=4)
+    assert [(r.Instrument, r.InstrumentType) for r in mixed] == [('AAA', 'Stock'), ('DDD', 'ETF')]

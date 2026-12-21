@@ -17,7 +17,8 @@ from schemas import *
 from athena_client import run_insert, run_query
 from math import isfinite
 import logging
-from metric_catalog import CURRENCY, CURRENCY_PER_SHARE, METRIC_CATALOG, METRICS_TABLE
+from metric_catalog import (CURRENCY, CURRENCY_PER_SHARE, FUNDAMENTAL_CATALOG, METRIC_CATALOG, METRICS_TABLE,
+                            PERFORMANCE_TABLE, TECHNICAL_CATALOG)
 
 log = logging.getLogger(__name__)
 
@@ -120,6 +121,23 @@ def finite_or_none(value):
 METRIC_MAX_AGE_MONTHS = 15
 # Amount metrics are compared only for companies that report in USD (there is no exchange-rate table).
 AMOUNT_UNITS = {CURRENCY, CURRENCY_PER_SHARE}
+# Technical metric columns, read from the performance table (alias t), one row per instrument.
+TECHNICAL_COLUMN_SQL = {
+    'Beta': 'CAST(t.beta AS double)',
+    'RSI': 'CAST(t.rsi AS double)',
+    'PctReturn': 'CAST(t.pctreturn AS double)',
+    'MaxFall': 'CAST(t.maxfall AS double)',
+    'JensensAlpha': 'CAST(t.alpha_benchmark AS double)',
+    'DurationAvgReturn': 'CAST(t.durationavgreturn AS double)',
+    'SharpeRatio': 'CAST(t.sharp AS double)',
+    'TrackingError': 'CAST(t.trackingerror_benchmark AS double)',
+    # Alpha is in percent and tracking error is a fraction (it is built from alpha / 100).
+    'InformationRatio': ('CASE WHEN t.trackingerror_benchmark <> 0 THEN '
+                         '(CAST(t.alpha_benchmark AS double) / 100) / CAST(t.trackingerror_benchmark AS double) END'),
+    'MarginalVaR': 'CAST(t.marginalvar AS double)',
+    'AvgVolume': 'CAST(t.avgvolume AS double)',
+    'Slope': 'CAST(t.slope AS double)',
+}
 
 
 def sql_literal(text: str) -> str:
@@ -197,9 +215,15 @@ def instrument_source_sql(portfolio: PortfolioType, metrics: list) -> str:
         star = f'r.{RANKING_STAR_COLUMNS[ranking][portfolio]}'
         columns += [f'{star} AS "{ranking.value}Rank"', f'{outlook_sql(star)} AS "{ranking.value}Outlook"']
     joins = ''
+    for m in metrics:
+        quote_identifier(m.ColumnName)  # checks the name is a plain identifier
+    technical = [m for m in metrics if m.Category == MetricCategory.TECHNICAL]
+    metrics = [m for m in metrics if m.Category == MetricCategory.FUNDAMENTAL]
+    if technical:
+        columns += [f'{TECHNICAL_COLUMN_SQL[m.ColumnName]} AS "{m.ColumnName}"' for m in technical]
+        joins += (f' LEFT JOIN {PERFORMANCE_TABLE} t ON t.levelname = p.symbol'
+                  ' AND CAST(t.investorid AS varchar) = CAST(p.investorid AS varchar)')
     if metrics:
-        for m in metrics:
-            quote_identifier(m.ColumnName)  # checks the name is a plain identifier
         names = ', '.join(sql_literal(m.ColumnName) for m in metrics)
         # Latest value of each metric per instrument, within the age limit.
         latest = ('SELECT symbol, metric, value FROM (SELECT symbol, metric, value, ROW_NUMBER() OVER '
@@ -221,7 +245,7 @@ def instrument_source_sql(portfolio: PortfolioType, metrics: list) -> str:
             currency_join = f' LEFT JOIN ({currency}) rc ON rc.symbol = l.symbol'
         values = f'SELECT l.symbol, {", ".join(pivots)} FROM ({latest}) l{currency_join} GROUP BY l.symbol'
         columns += [f'mv."{m.ColumnName}" AS "{m.ColumnName}"' for m in metrics]
-        joins = f' LEFT JOIN ({values}) mv ON mv.symbol = p.symbol'
+        joins += f' LEFT JOIN ({values}) mv ON mv.symbol = p.symbol'
     return (f'SELECT {", ".join(columns)} FROM {APPROVED_PRODUCTS_TABLE} p '
             f'JOIN {RANKING_TABLE} r ON r.symbol = p.symbol{joins}')
 
@@ -261,12 +285,13 @@ class AthenaRepository:
     def metrics(self):
         in_table = {r['metric'] for r in run_query(f'SELECT DISTINCT metric FROM {METRICS_TABLE} WHERE metric IS NOT NULL')}
         result = []
-        for definition in METRIC_CATALOG:
+        for definition in FUNDAMENTAL_CATALOG:
             if definition.ColumnName in in_table:
                 result.append(definition)
             else:  # no data for this metric
                 result.append(definition.model_copy(update={'Availability': MetricAvailability.DISABLED}))
-        unknown = sorted(in_table - {d.ColumnName for d in METRIC_CATALOG})
+        result += TECHNICAL_CATALOG  # fixed columns of the performance table, one row per instrument
+        unknown = sorted(in_table - {d.ColumnName for d in FUNDAMENTAL_CATALOG})
         if unknown:
             log.warning('Metrics in %s but not in metric_catalog.py (left out): %s', METRICS_TABLE, unknown)
         # New metrics saved by the chatbot (inactive dictionary rows) are listed as Pending.
@@ -696,8 +721,11 @@ def compile_query(request: InstrumentSearchAgentInput) -> InstrumentSearchQuery:
             if m is None or (m.MetricName,m.ColumnName,m.Unit)!=(f.MetricName,f.ColumnName,f.Unit) or (f.Period is not None and f.Period!=m.DefaultTimePeriod): raise ValueError('Invalid metric')
             if m.ColumnName not in columns: columns.append(m.ColumnName)
             p,v=numeric(quote_identifier(m.ColumnName),f.Criteria,f.Threshold,f.UpperThreshold)
-            # Metric filters apply to stocks only; ETFs are matched on rank (and sector) only.
-            other_parts.append(f"(\"InstrumentType\" = 'ETF' OR {p})"); other_values.extend(v)
+            # Fundamental metric filters apply to stocks only (ETFs have no fundamentals);
+            # ETFs are matched on rank (and sector). Technical metrics apply to ETFs too.
+            if m.Category == MetricCategory.FUNDAMENTAL:
+                p = f"(\"InstrumentType\" = 'ETF' OR {p})"
+            other_parts.append(p); other_values.extend(v)
         elif isinstance(f,InstrumentSearchFinding):
             if any(not s or len(s)>64 for s in f.Instruments): raise ValueError('Invalid symbol')
             p,v=in_list('"Instrument"',f.Instruments); other_parts.append(p); other_values.extend(v)

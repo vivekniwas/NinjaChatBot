@@ -4,7 +4,7 @@ import logging
 import re
 
 import tools
-from metric_catalog import METRIC_CATALOG, FRACTION
+from metric_catalog import FRACTION, FUNDAMENTAL_CATALOG, METRIC_CATALOG, TECHNICAL_CATALOG
 from schemas import MetricAvailability, TimePeriod
 
 # The 49 metric names exactly as they appear in ninja_trader_fundamental_metrics (14 Dec 2026).
@@ -24,14 +24,14 @@ TABLE_METRICS = {
 
 
 def test_catalog_matches_table_exactly():
-    columns = [d.ColumnName for d in METRIC_CATALOG]
+    columns = [d.ColumnName for d in FUNDAMENTAL_CATALOG]
     assert len(columns) == 49 and set(columns) == TABLE_METRICS
 
 
 def test_catalog_entries_are_consistent():
-    assert len({d.MetricId for d in METRIC_CATALOG}) == 49
-    assert len({d.MetricName.casefold() for d in METRIC_CATALOG}) == 49
-    for d in METRIC_CATALOG:
+    assert len({d.MetricId for d in METRIC_CATALOG}) == len(METRIC_CATALOG) == 61
+    assert len({d.MetricName.casefold() for d in METRIC_CATALOG}) == 61
+    for d in FUNDAMENTAL_CATALOG:
         assert d.MetricId == d.ColumnName
         assert re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', d.ColumnName)  # same rule as quote_identifier
         assert d.Description and d.Unit and d.DefaultTimePeriod is not None
@@ -71,7 +71,7 @@ def test_metrics_follows_the_table(monkeypatch, caplog):
     with caplog.at_level(logging.WARNING):
         result = tools.AthenaRepository().metrics()
     by = {d.ColumnName: d for d in result}
-    assert len(result) == 49 and 'BrandNewMetric' not in by
+    assert len(result) == 61 and 'BrandNewMetric' not in by
     assert by['Inventory'].Availability == MetricAvailability.DISABLED  # no data
     assert by['Revenue'].Availability == MetricAvailability.AVAILABLE
     assert 'BrandNewMetric' in caplog.text
@@ -83,7 +83,7 @@ def test_get_available_metrics_tool(monkeypatch):
     monkeypatch.setattr(tools, 'run_query', fake_athena(TABLE_METRICS))
     monkeypatch.setattr(tools, 'repository', lambda: tools.AthenaRepository())
     out = json.loads(tools.GetAvailableMetrics())
-    assert len(out) == 49 and {'MetricId', 'MetricName', 'Description', 'ColumnName', 'Unit'} <= set(out[0])
+    assert len(out) == 61 and {'MetricId', 'MetricName', 'Description', 'ColumnName', 'Unit'} <= set(out[0])
 
 
 def test_metrics_lists_pending_definitions(monkeypatch, caplog):
@@ -101,3 +101,16 @@ def test_metrics_lists_pending_definitions(monkeypatch, caplog):
     assert [(d.MetricId, d.MetricName, d.Unit, d.ColumnName, d.Aliases) for d in pending] == [
         ('INTERESTCOVERAGE', 'Interest Coverage', 'Ratio', 'PENDING', ['ICR'])]
     assert 'BROKEN' in caplog.text
+
+
+def test_technical_metrics():
+    by = {d.ColumnName: d for d in TECHNICAL_CATALOG}
+    assert len(by) == 12 and {d.Category.value for d in TECHNICAL_CATALOG} == {'Technical'}
+    assert (by['SharpeRatio'].MetricName, by['JensensAlpha'].MetricName, by['TrackingError'].MetricName,
+            by['InformationRatio'].MetricName) == ('Sharpe Ratio', "Jensen's Alpha", 'Tracking Error', 'Information Ratio')
+    assert by['PctReturn'].Unit == 'Percent' and '-8.1 means -8.1%' in by['PctReturn'].Description
+    assert by['TrackingError'].Unit == FRACTION and by['MarginalVaR'].Unit == FRACTION
+    assert all(d.Availability == MetricAvailability.AVAILABLE and d.DefaultTimePeriod is None for d in TECHNICAL_CATALOG)
+    # No technical name or alias is also used by a fundamental metric.
+    fundamental = {n.casefold() for d in FUNDAMENTAL_CATALOG for n in [d.MetricName, *d.Aliases]}
+    assert not fundamental & {n.casefold() for d in TECHNICAL_CATALOG for n in [d.MetricName, *d.Aliases]}

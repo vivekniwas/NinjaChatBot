@@ -56,8 +56,9 @@ def test_top_n_sorts_by_the_named_ranking():
     assert plan.sort_column == 'FundamentalRank'
 
 
-def test_fundamental_metrics_are_labelled_fundamental():
-    assert {m.Category for m in METRIC_CATALOG} == {MetricCategory.FUNDAMENTAL}
+def test_metric_categories():
+    counts = {c: sum(m.Category == c for m in METRIC_CATALOG) for c in MetricCategory}
+    assert counts == {MetricCategory.FUNDAMENTAL: 49, MetricCategory.TECHNICAL: 12, MetricCategory.QUALITATIVE: 0}
 
 
 def test_prompt_explains_three_rankings_and_metric_categories():
