@@ -132,8 +132,8 @@ TECHNICAL_COLUMN_SQL = {
     'SharpeRatio': 'CAST(t.sharp AS double)',
     'TrackingError': 'CAST(t.trackingerror_benchmark AS double)',
     # Alpha is in percent and tracking error is a fraction (it is built from alpha / 100).
-    'InformationRatio': ('CASE WHEN t.trackingerror_benchmark <> 0 THEN '
-                         '(CAST(t.alpha_benchmark AS double) / 100) / CAST(t.trackingerror_benchmark AS double) END'),
+    'InformationRatio': ('CASE WHEN t.trackingerror_benchmark <> 0 THEN round('
+                         '(CAST(t.alpha_benchmark AS double) / 100) / CAST(t.trackingerror_benchmark AS double), 4) END'),
     'MarginalVaR': 'CAST(t.marginalvar AS double)',
     'AvgVolume': 'CAST(t.avgvolume AS double)',
     'Slope': 'CAST(t.slope AS double)',
@@ -226,7 +226,9 @@ def instrument_source_sql(portfolio: PortfolioType, metrics: list) -> str:
     if metrics:
         names = ', '.join(sql_literal(m.ColumnName) for m in metrics)
         # Latest value of each metric per instrument, within the age limit.
-        latest = ('SELECT symbol, metric, value FROM (SELECT symbol, metric, value, ROW_NUMBER() OVER '
+        # The table stores values as REAL (about 7 digits: 0.2 is 0.20000000298...), so each value is
+        # converted to double and rounded to 4 decimals; otherwise "> 0.2" would match a stored 0.2.
+        latest = ('SELECT symbol, metric, round(CAST(value AS double), 4) AS value FROM (SELECT symbol, metric, value, ROW_NUMBER() OVER '
                   '(PARTITION BY symbol, metric ORDER BY endperiod DESC) AS rn '
                   f'FROM {METRICS_TABLE} WHERE metric IN ({names}) '
                   f"AND endperiod >= date_add('month', -{METRIC_MAX_AGE_MONTHS}, current_date)) WHERE rn = 1")
@@ -721,10 +723,10 @@ def compile_query(request: InstrumentSearchAgentInput) -> InstrumentSearchQuery:
             if m is None or (m.MetricName,m.ColumnName,m.Unit)!=(f.MetricName,f.ColumnName,f.Unit) or (f.Period is not None and f.Period!=m.DefaultTimePeriod): raise ValueError('Invalid metric')
             if m.ColumnName not in columns: columns.append(m.ColumnName)
             p,v=numeric(quote_identifier(m.ColumnName),f.Criteria,f.Threshold,f.UpperThreshold)
-            # Fundamental metric filters apply to stocks only (ETFs have no fundamentals);
-            # ETFs are matched on rank (and sector). Technical metrics apply to ETFs too.
+            # An ETF without a value for a fundamental metric is matched on rank (and sector) only.
+            # ETFs that have the value (and all technical metrics) are filtered like stocks.
             if m.Category == MetricCategory.FUNDAMENTAL:
-                p = f"(\"InstrumentType\" = 'ETF' OR {p})"
+                p = f"((\"InstrumentType\" = 'ETF' AND {quote_identifier(m.ColumnName)} IS NULL) OR {p})"
             other_parts.append(p); other_values.extend(v)
         elif isinstance(f,InstrumentSearchFinding):
             if any(not s or len(s)>64 for s in f.Instruments): raise ValueError('Invalid symbol')

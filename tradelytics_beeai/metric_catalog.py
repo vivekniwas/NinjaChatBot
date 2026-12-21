@@ -138,8 +138,8 @@ TECHNICAL_METRICS = [
      RATIO, ['Sharpe']),
     ('TrackingError', 'Tracking Error', 'How much the return above the benchmark varies over the last 90 days, '
      'as a fraction: 0.05 means 5%.', FRACTION, ['TE']),
-    ('InformationRatio', 'Information Ratio', "Jensen's Alpha divided by Tracking Error (alpha / 100 / tracking error). "
-     'Empty when the tracking error is 0.', RATIO, ['IR']),
+    ('InformationRatio', 'Information Ratio', "Jensen's Alpha divided by Tracking Error (alpha / 100 / tracking error), "
+     'rounded to 4 decimals. Empty when the tracking error is 0.', RATIO, ['IR']),
     ('MarginalVaR', 'Marginal VaR (95%)', '95% value at risk of the return over the last 90 days (1.96 x standard deviation), '
      'as a fraction: 0.18 means 18%.', FRACTION, ['VaR', 'Value at Risk', 'Marginal VaR']),
     ('AvgVolume', 'Average Volume', 'Average daily trading volume over the last 90 days, in shares.',

@@ -57,7 +57,7 @@ def test_get_portfolio_types():
 def test_compiled_query_has_instrument_type_and_etf_rule(athena):
     query = tools.compile_query(search_request())
     assert 'InstrumentType' in query.ExpectedColumns
-    assert '("InstrumentType" = \'ETF\' OR "Revenue_YoY_Growth" > ?)' in query.SQLQuery
+    assert '(("InstrumentType" = \'ETF\' AND "Revenue_YoY_Growth" IS NULL) OR "Revenue_YoY_Growth" > ?)' in query.SQLQuery
     assert query.SQLQuery.endswith('LIMIT 100 OFFSET 0')
 
 
@@ -66,8 +66,8 @@ def test_etf_exception_only_for_fundamental_metrics(athena):
         {'Type': 'Ranking', 'Ranking': 'Technical', 'ColumnName': 'TechnicalRank', 'Criteria': '>=', 'Threshold': 4},
         metric_finding('SharpeRatio', '>', 1), metric_finding('Revenue', '>', 1e9)])
     sql = tools.compile_query(request).SQLQuery
-    assert '"SharpeRatio" > ?' in sql and '("InstrumentType" = \'ETF\' OR "SharpeRatio"' not in sql
-    assert '("InstrumentType" = \'ETF\' OR "Revenue" > ?)' in sql
+    assert '"SharpeRatio" > ?' in sql and '"SharpeRatio" IS NULL' not in sql
+    assert '(("InstrumentType" = \'ETF\' AND "Revenue" IS NULL) OR "Revenue" > ?)' in sql
 
 
 def test_search_sql_shape_and_row_mapping(athena, monkeypatch):
@@ -141,15 +141,16 @@ def test_search_sql_runs_correctly_on_sample_data(athena, monkeypatch):
     con.execute('CREATE TABLE ninja_trader_instrument_ranking (symbol VARCHAR, fundbalancedstars INT, fundgrowthstars INT, '
                 'fundvaluestars INT, fundqualitystars INT, techbalancedstars INT, techgrowthstars INT, techvaluestars INT, '
                 'techqualitystars INT, newsstars INT)')
-    con.execute('CREATE TABLE ninja_trader_fundamental_metrics (symbol VARCHAR, currency VARCHAR, startperiod DATE, endperiod DATE, value DOUBLE, metric VARCHAR)')
+    con.execute('CREATE TABLE ninja_trader_fundamental_metrics (symbol VARCHAR, currency VARCHAR, startperiod DATE, endperiod DATE, value REAL, metric VARCHAR)')  # REAL, as in Athena
     con.execute('CREATE TABLE sec_companyfacts_iceberg (symbol VARCHAR, entityname VARCHAR)')
     products = [('AAA', 'Information Technology', 'Stock'), ('BBB', 'Technology', 'Stock'), ('CCC', 'Information Technology', 'Stock'),
                 ('DDD', 'Information Technology', 'ETF'), ('EEE', 'Energy', 'ETF'), ('FFF', 'Information Technology', 'Stock'),
-                ('GGG', 'Information Technology', 'Stock'), ('HHH', 'Information Technology', 'Stock'), ('III', 'Information Technology', 'Stock')]
+                ('GGG', 'Information Technology', 'Stock'), ('HHH', 'Information Technology', 'Stock'), ('III', 'Information Technology', 'Stock'),
+                ('JJJ', 'Information Technology', 'Stock')]
     con.executemany("INSERT INTO ninja_trader_approved_products_list VALUES (?, ?, NULL, ?, '57')", products)
     # columns: balanced, growth, value, quality; III is not ranked
     ranks = [('AAA', 2, 5, 3, 3), ('BBB', 3, 4, 3, 3), ('CCC', 3, 4, 3, 3), ('DDD', 3, 5, 3, 3), ('EEE', 3, 5, 3, 3),
-             ('FFF', 5, 3, 5, 5), ('GGG', 5, 1, 5, 5), ('HHH', 5, 5, 5, 5)]
+             ('FFF', 5, 3, 5, 5), ('GGG', 5, 1, 5, 5), ('HHH', 5, 5, 5, 5), ('JJJ', 2, 4, 3, 3)]
     # Technical stars: growth column = fundamental growth stars - 1 (min 1); other technical columns 3; news 4 (AAA: 5).
     con.executemany('INSERT INTO ninja_trader_instrument_ranking VALUES (?, ?, ?, ?, ?, 3, ?, 3, 3, ?)',
                     [(*r, max(r[2] - 1, 1), 5 if r[0] == 'AAA' else 4) for r in ranks])
@@ -162,6 +163,7 @@ def test_search_sql_runs_correctly_on_sample_data(athena, monkeypatch):
         ('GGG', 'usd', recent, 3e9, 'Revenue'), ('GGG', None, recent, 0.5, 'Revenue_YoY_Growth'),       # low Growth stars
         ('HHH', 'usd', stale, 3e9, 'Revenue'), ('HHH', None, stale, 0.5, 'Revenue_YoY_Growth'),         # too old
         ('III', 'usd', recent, 3e9, 'Revenue'), ('III', None, recent, 0.5, 'Revenue_YoY_Growth'),       # unranked
+        ('JJJ', 'usd', recent, 3e9, 'Revenue'), ('JJJ', None, recent, 0.2, 'Revenue_YoY_Growth'),       # exactly 0.2: not > 0.2
     ]
     con.executemany('INSERT INTO ninja_trader_fundamental_metrics VALUES (?, ?, NULL, ?, ?, ?)',
                     [(s, c, d, v, m) for s, c, d, v, m in facts])
@@ -238,3 +240,9 @@ def test_search_sql_runs_correctly_on_sample_data(athena, monkeypatch):
     mixed = tech_search([metric_finding('SharpeRatio', '>', 0), metric_finding('Revenue_YoY_Growth', '>', 0.2),
                          {'Type': 'Sector', 'SectorNames': ['Information Technology']}], rank=4)
     assert [(r.Instrument, r.InstrumentType) for r in mixed] == [('AAA', 'Stock'), ('DDD', 'ETF')]
+
+    # An ETF that has a value for a fundamental metric is filtered like a stock.
+    con.execute("INSERT INTO ninja_trader_fundamental_metrics VALUES ('DDD', NULL, NULL, ?, 0.05, 'Revenue_YoY_Growth')", [recent])
+    assert [r.Instrument for r in tech_search([metric_finding('SharpeRatio', '>', 0), metric_finding('Revenue_YoY_Growth', '>', 0.2),
+                                              {'Type': 'Sector', 'SectorNames': ['Information Technology']}], rank=4)] == ['AAA']
+    assert ir['DDD'] == -0.66   # rounded to 4 decimals in SQL
