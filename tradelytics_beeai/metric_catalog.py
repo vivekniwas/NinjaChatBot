@@ -1,4 +1,4 @@
-from schemas import MetricAvailability, MetricDefinition, TimePeriod
+from schemas import MetricAvailability, MetricCategory, MetricDefinition, TimePeriod
 
 METRICS_TABLE = 'ninja_trader_fundamental_metrics'
 
@@ -84,7 +84,8 @@ def build_catalog() -> list[MetricDefinition]:
             MetricId=column, MetricName=name, Description=description, ColumnName=column, Unit=unit,
             Aliases=[a for a in dict.fromkeys(aliases) if a.casefold() != name.casefold()],  # no repeats of the name
             DefaultTimePeriod=period,
-            Availability=DISABLED if column in DISABLED_METRICS else MetricAvailability.AVAILABLE))
+            Availability=DISABLED if column in DISABLED_METRICS else MetricAvailability.AVAILABLE,
+            Category=MetricCategory.FUNDAMENTAL))
 
     base = {}
     for column, name, description, unit, period, aliases in BASE_METRICS:

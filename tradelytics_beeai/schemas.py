@@ -34,11 +34,18 @@ class RankingOutlook(str, Enum):
 
 
 class PortfolioType(str, Enum):
-    """Rebalancing objective. It decides which Fundamental star rating is used."""
+    """Rebalancing objective. It decides which Fundamental and Technical star ratings are used."""
     BALANCED = 'Balanced'
     GROWTH = 'Growth'
     VALUE = 'Value'
     QUALITY = 'Quality'
+
+
+class MetricCategory(str, Enum):
+    """Kind of metric, matching the three rankings."""
+    FUNDAMENTAL = 'Fundamental'
+    TECHNICAL = 'Technical'
+    QUALITATIVE = 'Qualitative'
 
 
 class ComparisonCriteria(str, Enum):
@@ -132,6 +139,7 @@ class MetricDefinition(SchemaModel):
     Aliases: list[str] = Field(default_factory=list)
     DefaultTimePeriod: TimePeriod | None = None
     Availability: MetricAvailability = MetricAvailability.AVAILABLE
+    Category: MetricCategory = MetricCategory.FUNDAMENTAL
 
 
 class RankingDefinition(SchemaModel):

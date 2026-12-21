@@ -38,20 +38,25 @@ APPROVED_PRODUCTS_TABLE = 'ninja_trader_approved_products_list'
 RANKING_TABLE = 'ninja_trader_instrument_ranking'
 RANKING_LABEL_VIEW = 'ninja_trader_instrument_ranking_final'
 
-# Search uses the Fundamental ranking only.
-# Each portfolio type has its own Fundamental star column (1-5).
-PORTFOLIO_STAR_COLUMNS = {
-    PortfolioType.BALANCED: 'fundbalancedstars',
-    PortfolioType.GROWTH: 'fundgrowthstars',
-    PortfolioType.VALUE: 'fundvaluestars',
-    PortfolioType.QUALITY: 'fundqualitystars',
+# Star columns (1-5) in ninja_trader_instrument_ranking for each ranking type.
+# Fundamental and Technical have one column per portfolio type.
+# Qualitative (news) is the same for every portfolio type.
+RANKING_STAR_COLUMNS = {
+    RankingType.FUNDAMENTAL: {
+        PortfolioType.BALANCED: 'fundbalancedstars', PortfolioType.GROWTH: 'fundgrowthstars',
+        PortfolioType.VALUE: 'fundvaluestars', PortfolioType.QUALITY: 'fundqualitystars'},
+    RankingType.TECHNICAL: {
+        PortfolioType.BALANCED: 'techbalancedstars', PortfolioType.GROWTH: 'techgrowthstars',
+        PortfolioType.VALUE: 'techvaluestars', PortfolioType.QUALITY: 'techqualitystars'},
+    RankingType.QUALITATIVE: {t: 'newsstars' for t in PortfolioType},
 }
+RANKING_ORDER = (RankingType.FUNDAMENTAL, RankingType.TECHNICAL, RankingType.QUALITATIVE)
 DEFAULT_PORTFOLIO_TYPE = PortfolioType.BALANCED
 PORTFOLIO_DESCRIPTIONS = {
-    PortfolioType.BALANCED: 'Balanced fundamental rating. Used when no portfolio type is given.',
-    PortfolioType.GROWTH: 'Fundamental rating for a growth portfolio.',
-    PortfolioType.VALUE: 'Fundamental rating for a value portfolio.',
-    PortfolioType.QUALITY: 'Fundamental rating for a quality portfolio.',
+    PortfolioType.BALANCED: 'Balanced fundamental and technical ratings. Used when no portfolio type is given.',
+    PortfolioType.GROWTH: 'Fundamental and technical ratings for a growth portfolio.',
+    PortfolioType.VALUE: 'Fundamental and technical ratings for a value portfolio.',
+    PortfolioType.QUALITY: 'Fundamental and technical ratings for a quality portfolio.',
 }
 OUTLOOK_DESCRIPTION = 'Label derived from the star rating: 5 = Exceptional, 4 = Very Good, 3 = Good, below 3 = Poor.'
 
@@ -173,21 +178,24 @@ def portfolio_type_definitions() -> list:
                                     IsDefault=t == DEFAULT_PORTFOLIO_TYPE) for t in PortfolioType]
 
 
-def instrument_source_sql(star_column: str, metrics: list) -> str:
+def outlook_sql(star: str) -> str:
+    """Label for a star column: the same labels as ninja_trader_instrument_ranking_final."""
+    return (f"CASE WHEN {star} = 5 THEN 'Exceptional' WHEN {star} = 4 THEN 'Very Good' "
+            f"WHEN {star} = 3 THEN 'Good' WHEN {star} < 3 THEN 'Poor' END")
+
+
+def instrument_source_sql(portfolio: PortfolioType, metrics: list) -> str:
     """SQL for one row per ranked instrument: the table the compiled search query reads.
-    Columns: Instrument, InstrumentName (filled later), InstrumentType, Sector, FundamentalRank,
-    FundamentalOutlook, and one column per requested metric (latest value per instrument)."""
-    if star_column not in PORTFOLIO_STAR_COLUMNS.values():
-        raise ValueError(f'Unknown star column: {star_column}')
-    star = f'r.{star_column}'
+    Columns: Instrument, InstrumentName (filled later), InstrumentType, Sector, a rank and an outlook
+    for each ranking type (stars chosen by the portfolio type), and one column per requested metric."""
+    portfolio = PortfolioType(portfolio)
     sector = ('CASE p.sector ' + ' '.join(f'WHEN {sql_literal(k)} THEN {sql_literal(v)}'
                                           for k, v in SECTOR_NORMALIZATION.items()) + ' ELSE p.sector END')
-    # Same labels as ninja_trader_instrument_ranking_final.
-    outlook = (f"CASE WHEN {star} = 5 THEN 'Exceptional' WHEN {star} = 4 THEN 'Very Good' "
-               f"WHEN {star} = 3 THEN 'Good' WHEN {star} < 3 THEN 'Poor' END")
     columns = ['p.symbol AS "Instrument"', 'CAST(NULL AS varchar) AS "InstrumentName"',
-               'p.producttype AS "InstrumentType"', f'{sector} AS "Sector"',
-               f'{star} AS "FundamentalRank"', f'{outlook} AS "FundamentalOutlook"']
+               'p.producttype AS "InstrumentType"', f'{sector} AS "Sector"']
+    for ranking in RANKING_ORDER:
+        star = f'r.{RANKING_STAR_COLUMNS[ranking][portfolio]}'
+        columns += [f'{star} AS "{ranking.value}Rank"', f'{outlook_sql(star)} AS "{ranking.value}Outlook"']
     joins = ''
     if metrics:
         for m in metrics:
@@ -281,30 +289,34 @@ class AthenaRepository:
                 pending[code] = definition
         return result + [pending[k] for k in sorted(pending)]
     def rankings(self):
-        # Search uses the Fundamental ranking only (one star column per portfolio type).
-        columns = list(PORTFOLIO_STAR_COLUMNS.values())
+        # Three rankings. Stars come from the ranking table; labels from the final ranking view.
+        columns = sorted({c for per_type in RANKING_STAR_COLUMNS.values() for c in per_type.values()})
         scale = run_query('SELECT ' + ', '.join(f'MIN({c}) AS min_{c}, MAX({c}) AS max_{c}' for c in columns)
                           + f' FROM {RANKING_TABLE}')[0]
         labels = {r['label'] for r in run_query(
-            f'SELECT DISTINCT fundamentalrank AS label FROM {RANKING_LABEL_VIEW} WHERE fundamentalrank IS NOT NULL')}
+            f'SELECT DISTINCT label FROM (SELECT fundamentalrank AS label FROM {RANKING_LABEL_VIEW}'
+            f' UNION ALL SELECT technicalrank FROM {RANKING_LABEL_VIEW}'
+            f' UNION ALL SELECT qualitativerank FROM {RANKING_LABEL_VIEW}) WHERE label IS NOT NULL')}
         unknown = sorted(labels - {o.value for o in RankingOutlook})
         if unknown:
             raise ValueError(f'Unexpected ranking labels in {RANKING_LABEL_VIEW}: {unknown}')
         outlooks = [o for o in RankingOutlook if o.value in labels]
-        lows = [scale[f'min_{c}'] for c in columns if scale[f'min_{c}'] is not None]
-        highs = [scale[f'max_{c}'] for c in columns if scale[f'max_{c}'] is not None]
-        if not lows:
-            raise ValueError(f'No Fundamental star ratings in {RANKING_TABLE}')
-        low, high = min(lows), max(highs)
-        fundamental = RankingType.FUNDAMENTAL
-        return [
-            RankingDefinition(Ranking=fundamental, ColumnName='FundamentalRank', MinimumRank=float(low),
-                              MaximumRank=float(high), HigherRankIsBetter=True,
-                              Description=f'Fundamental star rating from {low} to {high}; higher is better. '
-                                          'Depends on the portfolio type (Balanced if none is given).'),
-            RankingDefinition(Ranking=fundamental, ColumnName='FundamentalOutlook',
-                              SupportedOutlooks=outlooks, Description=OUTLOOK_DESCRIPTION),
-        ]
+        result = []
+        for ranking in RANKING_ORDER:
+            cols = sorted(set(RANKING_STAR_COLUMNS[ranking].values()))
+            lows = [scale[f'min_{c}'] for c in cols if scale[f'min_{c}'] is not None]
+            highs = [scale[f'max_{c}'] for c in cols if scale[f'max_{c}'] is not None]
+            if not lows:
+                raise ValueError(f'No {ranking.value} star ratings in {RANKING_TABLE}')
+            low, high = min(lows), max(highs)
+            scope = ('Same for every portfolio type.' if len(cols) == 1
+                     else 'Depends on the portfolio type (Balanced if none is given).')
+            result.append(RankingDefinition(Ranking=ranking, ColumnName=f'{ranking.value}Rank', MinimumRank=float(low),
+                                            MaximumRank=float(high), HigherRankIsBetter=True,
+                                            Description=f'{ranking.value} star rating from {low} to {high}; higher is better. {scope}'))
+            result.append(RankingDefinition(Ranking=ranking, ColumnName=f'{ranking.value}Outlook',
+                                            SupportedOutlooks=outlooks, Description=OUTLOOK_DESCRIPTION))
+        return result
 
     def portfolio_types(self):
         return portfolio_type_definitions()
@@ -420,7 +432,7 @@ class AthenaRepository:
         body, limit, offset = match.group(1), int(match.group(2)), int(match.group(3))
         available = {m.ColumnName: m for m in self.metrics() if m.Availability == MetricAvailability.AVAILABLE}
         wanted = [available[c] for c in query.ExpectedColumns if c in available]
-        source = instrument_source_sql(PORTFOLIO_STAR_COLUMNS[request.PortfolioType], wanted)
+        source = instrument_source_sql(request.PortfolioType, wanted)
         # Athena puts OFFSET before LIMIT.
         sql = f'WITH "InstrumentRankingAndAnalysis" AS ({source}) {body} OFFSET {offset} LIMIT {limit}'
         rows = run_query(sql, [p.ParameterValue for p in query.Parameters], max_rows=limit)

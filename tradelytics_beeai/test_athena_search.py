@@ -18,10 +18,9 @@ from schemas import (BeeAICoordinatorOutput, InstrumentSearchAgentInput, Instrum
 
 SECTORS = [SectorDefinition(SectorId='INFORMATION_TECHNOLOGY', SectorName='Information Technology'),
            SectorDefinition(SectorId='ENERGY', SectorName='Energy')]
-RANKINGS = [RankingDefinition(Ranking=RankingType.FUNDAMENTAL, ColumnName='FundamentalRank', MinimumRank=1,
-                              MaximumRank=5, HigherRankIsBetter=True),
-            RankingDefinition(Ranking=RankingType.FUNDAMENTAL, ColumnName='FundamentalOutlook',
-                              SupportedOutlooks=list(RankingOutlook))]
+RANKINGS = [d for r in RankingType for d in (
+    RankingDefinition(Ranking=r, ColumnName=f'{r.value}Rank', MinimumRank=1, MaximumRank=5, HigherRankIsBetter=True),
+    RankingDefinition(Ranking=r, ColumnName=f'{r.value}Outlook', SupportedOutlooks=list(RankingOutlook)))]
 METRICS = {m.ColumnName: m for m in METRIC_CATALOG}
 
 
@@ -130,7 +129,9 @@ def test_search_sql_runs_correctly_on_sample_data(athena, monkeypatch):
     recent, older, stale = today - timedelta(days=60), today - timedelta(days=400), today - timedelta(days=620)
     con = duckdb.connect()
     con.execute('CREATE TABLE ninja_trader_approved_products_list (symbol VARCHAR, sector VARCHAR, industry VARCHAR, producttype VARCHAR)')
-    con.execute('CREATE TABLE ninja_trader_instrument_ranking (symbol VARCHAR, fundbalancedstars INT, fundgrowthstars INT, fundvaluestars INT, fundqualitystars INT)')
+    con.execute('CREATE TABLE ninja_trader_instrument_ranking (symbol VARCHAR, fundbalancedstars INT, fundgrowthstars INT, '
+                'fundvaluestars INT, fundqualitystars INT, techbalancedstars INT, techgrowthstars INT, techvaluestars INT, '
+                'techqualitystars INT, newsstars INT)')
     con.execute('CREATE TABLE ninja_trader_fundamental_metrics (symbol VARCHAR, currency VARCHAR, startperiod DATE, endperiod DATE, value DOUBLE, metric VARCHAR)')
     con.execute('CREATE TABLE sec_companyfacts_iceberg (symbol VARCHAR, entityname VARCHAR)')
     products = [('AAA', 'Information Technology', 'Stock'), ('BBB', 'Technology', 'Stock'), ('CCC', 'Information Technology', 'Stock'),
@@ -140,7 +141,9 @@ def test_search_sql_runs_correctly_on_sample_data(athena, monkeypatch):
     # columns: balanced, growth, value, quality; III is not ranked
     ranks = [('AAA', 2, 5, 3, 3), ('BBB', 3, 4, 3, 3), ('CCC', 3, 4, 3, 3), ('DDD', 3, 5, 3, 3), ('EEE', 3, 5, 3, 3),
              ('FFF', 5, 3, 5, 5), ('GGG', 5, 1, 5, 5), ('HHH', 5, 5, 5, 5)]
-    con.executemany('INSERT INTO ninja_trader_instrument_ranking VALUES (?, ?, ?, ?, ?)', ranks)
+    # Technical stars: growth column = fundamental growth stars - 1 (min 1); other technical columns 3; news 4 (AAA: 5).
+    con.executemany('INSERT INTO ninja_trader_instrument_ranking VALUES (?, ?, ?, ?, ?, 3, ?, 3, 3, ?)',
+                    [(*r, max(r[2] - 1, 1), 5 if r[0] == 'AAA' else 4) for r in ranks])
     facts = [
         ('AAA', 'usd', recent, 2e9, 'Revenue'), ('AAA', 'usd', older, 5e8, 'Revenue'), ('AAA', None, recent, 0.3, 'Revenue_YoY_Growth'),
         ('BBB', 'cny', recent, 5e9, 'Revenue'), ('BBB', None, recent, 0.5, 'Revenue_YoY_Growth'),       # not USD -> no amount match
@@ -181,3 +184,16 @@ def test_search_sql_runs_correctly_on_sample_data(athena, monkeypatch):
     assert [r.Instrument for r in search(portfolio='Balanced', metrics=False)] == ['FFF', 'GGG', 'HHH']
     # Sector normalization without metric filters: BBB's 'Technology' counts as Information Technology.
     assert 'BBB' in [r.Instrument for r in search(portfolio='Growth', metrics=False)]
+
+    # Technical and Qualitative rankings, chosen by the portfolio type.
+    def rank_search(column, threshold, portfolio='Growth'):
+        request = InstrumentSearchAgentInput(InquiryId='q2', PortfolioType=portfolio, SearchFindings=[
+            {'Type': 'Ranking', 'Ranking': column.replace('Rank', ''), 'ColumnName': column, 'Criteria': '>=', 'Threshold': threshold}])
+        return tools.AthenaRepository().search(tools.compile_query(request), request)
+    technical = rank_search('TechnicalRank', 4)             # growth technical stars = growth fundamental - 1
+    assert [r.Instrument for r in technical] == ['AAA', 'DDD', 'EEE', 'HHH']
+    assert technical[0].TechnicalRank == 4.0 and technical[0].TechnicalOutlook == RankingOutlook.VERY_GOOD
+    assert rank_search('TechnicalRank', 4, portfolio='Balanced') == []   # balanced technical column is 3
+    qualitative = rank_search('QualitativeRank', 5)          # news stars ignore the portfolio type
+    assert [r.Instrument for r in qualitative] == ['AAA'] and qualitative[0].QualitativeOutlook == RankingOutlook.EXCEPTIONAL
+    assert [r.Instrument for r in rank_search('QualitativeRank', 5, portfolio='Value')] == ['AAA']

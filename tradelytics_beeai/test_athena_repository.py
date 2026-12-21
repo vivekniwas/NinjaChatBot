@@ -25,7 +25,7 @@ def fake_query(sector_rows=None, scale=None, labels=None):
 
 
 def full_scale(low=1, high=5):
-    cols = list(tools.PORTFOLIO_STAR_COLUMNS.values())
+    cols = {c for per_type in tools.RANKING_STAR_COLUMNS.values() for c in per_type.values()}
     return {**{f'min_{c}': low for c in cols}, **{f'max_{c}': high for c in cols}}
 
 
@@ -50,21 +50,24 @@ def test_sectors_fail_if_normalization_target_missing(monkeypatch):
         tools.AthenaRepository().sectors()
 
 
-def test_rankings_fundamental_only(monkeypatch):
+def test_rankings_three_types(monkeypatch):
     scale = full_scale()
-    scale['min_fundgrowthstars'] = 2
+    scale['min_newsstars'] = 2          # Qualitative uses only newsstars
     run = fake_query(scale=scale, labels=['Good', 'Poor', 'Exceptional', 'Very Good'])
     monkeypatch.setattr(tools, 'run_query', run)
     result = tools.AthenaRepository().rankings()
-    assert [r.ColumnName for r in result] == ['FundamentalRank', 'FundamentalOutlook']
-    assert {r.Ranking for r in result} == {RankingType.FUNDAMENTAL}
-    rank, outlook = result
-    assert (rank.MinimumRank, rank.MaximumRank, rank.HigherRankIsBetter) == (1.0, 5.0, True)
-    assert outlook.SupportedOutlooks == [RankingOutlook.EXCEPTIONAL, RankingOutlook.VERY_GOOD,
-                                         RankingOutlook.GOOD, RankingOutlook.POOR]
-    assert outlook.MinimumRank is None
-    assert 'newsstars' not in run.calls[0][0] and 'techbalancedstars' not in run.calls[0][0]
-    assert 'fundamentalrank' in run.calls[1][0]
+    assert [r.ColumnName for r in result] == ['FundamentalRank', 'FundamentalOutlook', 'TechnicalRank',
+                                              'TechnicalOutlook', 'QualitativeRank', 'QualitativeOutlook']
+    by = {r.ColumnName: r for r in result}
+    assert (by['QualitativeRank'].MinimumRank, by['QualitativeRank'].MaximumRank) == (2.0, 5.0)
+    assert (by['TechnicalRank'].MinimumRank, by['TechnicalRank'].MaximumRank) == (1.0, 5.0)
+    assert 'Same for every portfolio type' in by['QualitativeRank'].Description
+    assert 'Depends on the portfolio type' in by['TechnicalRank'].Description
+    assert by['TechnicalOutlook'].SupportedOutlooks == [RankingOutlook.EXCEPTIONAL, RankingOutlook.VERY_GOOD,
+                                                        RankingOutlook.GOOD, RankingOutlook.POOR]
+    for column in ('newsstars', 'techgrowthstars', 'fundqualitystars'):
+        assert f'MIN({column})' in run.calls[0][0]
+    assert 'technicalrank' in run.calls[1][0] and 'qualitativerank' in run.calls[1][0]
 
 
 def test_rankings_reject_unknown_label(monkeypatch):
@@ -82,5 +85,5 @@ def test_rankings_fail_on_empty_table(monkeypatch):
 def test_tool_functions_encode_json(monkeypatch):
     monkeypatch.setattr(tools, 'run_query', fake_query(sector_rows=STANDARD, scale=full_scale(), labels=['Good']))
     assert '"SectorName": "Energy"' in tools.GetAvailableSectors()
-    assert '"ColumnName": "FundamentalRank"' in tools.GetRankingDefinitions()
-    assert 'TechnicalRank' not in tools.GetRankingDefinitions()
+    out = tools.GetRankingDefinitions()
+    assert '"ColumnName": "FundamentalRank"' in out and '"ColumnName": "QualitativeOutlook"' in out

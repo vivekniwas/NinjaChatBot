@@ -30,8 +30,13 @@ OUTLOOK_PATTERNS = (
     (RankingOutlook.GOOD, re.compile(r'\bgood\b', re.I)),
     (RankingOutlook.POOR, re.compile(r'\bpoor\b', re.I)),
 )
+RANKING_PATTERNS = (
+    (RankingType.FUNDAMENTAL, re.compile(r'\bfundamental(?:s|ly)?\b', re.I)),
+    (RankingType.TECHNICAL, re.compile(r'\btechnical(?:s|ly)?\b', re.I)),
+    (RankingType.QUALITATIVE, re.compile(r'\bqualitative(?:ly)?\b|\bnews\b|\bsentiment\b', re.I)),
+)
 STAR_PATTERN = re.compile(
-    r'(?:star\s+rating|fundamental\s+rank|rank)\s*(?:of\s*)?(?:>=|>|at\s+least|or\s+higher)?\s*(\d+(?:\.\d+)?)'
+    r'(?:star\s+rating|(?:fundamental|technical|qualitative)\s+rank|rank)\s*(?:of\s*)?(?:>=|>|at\s+least|or\s+higher)?\s*(\d+(?:\.\d+)?)'
     r'|(\d+(?:\.\d+)?)\s*(?:or\s+higher|stars?)',
     re.I,
 )
@@ -96,6 +101,16 @@ def named_outlook(text: str) -> RankingOutlook | None:
     return found[0] if len(found) == 1 else None
 
 
+def named_ranking(text: str) -> RankingType | None:
+    """The one ranking type the inquiry names (Fundamental, Technical or Qualitative), or None."""
+    found = [ranking for ranking, pattern in RANKING_PATTERNS if pattern.search(text)]
+    return found[0] if len(found) == 1 else None
+
+
+def named_rankings(text: str) -> list[RankingType]:
+    return [ranking for ranking, pattern in RANKING_PATTERNS if pattern.search(text)]
+
+
 def named_star(text: str) -> float | None:
     match = STAR_PATTERN.search(text)
     if not match:
@@ -153,14 +168,18 @@ def apply_outlook(text: str, analysis: BeeAICoordinatorOutput) -> None:
     outlook = named_outlook(text)
     if outlook is None or named_star(text) is not None:
         return
+    rankings = named_rankings(text)
+    if len(rankings) > 1:
+        return  # one label but several rankings named: keep what the model extracted
+    ranking = rankings[0] if rankings else RankingType.FUNDAMENTAL
     kept = []
     replaced = False
     for finding in analysis.SearchFindings:
-        if isinstance(finding, RankingSearchFinding) and finding.Ranking == RankingType.FUNDAMENTAL:
+        if isinstance(finding, RankingSearchFinding) and finding.Ranking == ranking:
             if not replaced:
                 kept.append(RankingSearchFinding(
-                    Ranking=RankingType.FUNDAMENTAL,
-                    ColumnName='FundamentalOutlook',
+                    Ranking=ranking,
+                    ColumnName=f'{ranking.value}Outlook',
                     Criteria=ComparisonCriteria.EQUAL,
                     Threshold=outlook,
                 ))
@@ -169,8 +188,8 @@ def apply_outlook(text: str, analysis: BeeAICoordinatorOutput) -> None:
         kept.append(finding)
     if not replaced:
         kept.insert(0, RankingSearchFinding(
-            Ranking=RankingType.FUNDAMENTAL,
-            ColumnName='FundamentalOutlook',
+            Ranking=ranking,
+            ColumnName=f'{ranking.value}Outlook',
             Criteria=ComparisonCriteria.EQUAL,
             Threshold=outlook,
         ))
@@ -448,5 +467,6 @@ def apply_remaining_context(text: str, analysis: BeeAICoordinatorOutput, ref: Tr
     if count is not None:
         limit = min(count, MAX_TOP_N)
         metric = sort_metric(text, ref)
-        sort_column = metric.ColumnName if metric is not None else 'FundamentalRank'
+        ranking = named_ranking(text) or RankingType.FUNDAMENTAL
+        sort_column = metric.ColumnName if metric is not None else f'{ranking.value}Rank'
     return SearchPlan(limit=limit, sort_column=sort_column, sort_descending=descending)
