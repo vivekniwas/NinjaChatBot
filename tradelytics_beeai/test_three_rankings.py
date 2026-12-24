@@ -42,10 +42,18 @@ def test_outlook_without_a_ranking_stays_fundamental():
     assert outlook_findings(parsed) == [(RankingType.FUNDAMENTAL, 'FundamentalOutlook', RankingOutlook.VERY_GOOD)]
 
 
-def test_outlook_with_two_rankings_named_is_left_to_the_model():
+def test_one_label_before_two_rankings_applies_to_both():
     findings = [{'Type': 'Ranking', 'Ranking': 'Technical', 'ColumnName': 'TechnicalOutlook', 'Criteria': '=', 'Threshold': 'Good'}]
     parsed = analysis(findings)
     apply_remaining_context('Exceptional fundamental and technical outlook', parsed, reference())
+    assert outlook_findings(parsed) == [(RankingType.FUNDAMENTAL, 'FundamentalOutlook', RankingOutlook.EXCEPTIONAL),
+                                        (RankingType.TECHNICAL, 'TechnicalOutlook', RankingOutlook.EXCEPTIONAL)]
+
+
+def test_two_labels_for_one_ranking_are_left_to_the_model():
+    findings = [{'Type': 'Ranking', 'Ranking': 'Technical', 'ColumnName': 'TechnicalOutlook', 'Criteria': '=', 'Threshold': 'Good'}]
+    parsed = analysis(findings)
+    apply_remaining_context('Exceptional technical outlook or Good technical outlook', parsed, reference())
     assert outlook_findings(parsed) == [(RankingType.TECHNICAL, 'TechnicalOutlook', RankingOutlook.GOOD)]
 
 
