@@ -17,7 +17,9 @@ from schemas import *
 from athena_client import run_insert, run_query
 from math import isfinite
 import logging
-from metric_catalog import CURRENCY, CURRENCY_PER_SHARE, METRIC_CATALOG, METRICS_TABLE
+from metric_catalog import (CURRENCY, CURRENCY_PER_SHARE, FUNDAMENTAL_CATALOG, METRIC_CATALOG, METRICS_TABLE,
+                            PERFORMANCE_TABLE, QUAL_SCORES_TABLE, QUALITATIVE_CATALOG, QUALITATIVE_COLUMNS,
+                            TECHNICAL_CATALOG)
 
 log = logging.getLogger(__name__)
 
@@ -38,20 +40,25 @@ APPROVED_PRODUCTS_TABLE = 'ninja_trader_approved_products_list'
 RANKING_TABLE = 'ninja_trader_instrument_ranking'
 RANKING_LABEL_VIEW = 'ninja_trader_instrument_ranking_final'
 
-# Search uses the Fundamental ranking only.
-# Each portfolio type has its own Fundamental star column (1-5).
-PORTFOLIO_STAR_COLUMNS = {
-    PortfolioType.BALANCED: 'fundbalancedstars',
-    PortfolioType.GROWTH: 'fundgrowthstars',
-    PortfolioType.VALUE: 'fundvaluestars',
-    PortfolioType.QUALITY: 'fundqualitystars',
+# Star columns (1-5) in ninja_trader_instrument_ranking for each ranking type.
+# Fundamental and Technical have one column per portfolio type.
+# Qualitative (news) is the same for every portfolio type.
+RANKING_STAR_COLUMNS = {
+    RankingType.FUNDAMENTAL: {
+        PortfolioType.BALANCED: 'fundbalancedstars', PortfolioType.GROWTH: 'fundgrowthstars',
+        PortfolioType.VALUE: 'fundvaluestars', PortfolioType.QUALITY: 'fundqualitystars'},
+    RankingType.TECHNICAL: {
+        PortfolioType.BALANCED: 'techbalancedstars', PortfolioType.GROWTH: 'techgrowthstars',
+        PortfolioType.VALUE: 'techvaluestars', PortfolioType.QUALITY: 'techqualitystars'},
+    RankingType.QUALITATIVE: {t: 'newsstars' for t in PortfolioType},
 }
+RANKING_ORDER = (RankingType.FUNDAMENTAL, RankingType.TECHNICAL, RankingType.QUALITATIVE)
 DEFAULT_PORTFOLIO_TYPE = PortfolioType.BALANCED
 PORTFOLIO_DESCRIPTIONS = {
-    PortfolioType.BALANCED: 'Balanced fundamental rating. Used when no portfolio type is given.',
-    PortfolioType.GROWTH: 'Fundamental rating for a growth portfolio.',
-    PortfolioType.VALUE: 'Fundamental rating for a value portfolio.',
-    PortfolioType.QUALITY: 'Fundamental rating for a quality portfolio.',
+    PortfolioType.BALANCED: 'Balanced fundamental and technical ratings. Used when no portfolio type is given.',
+    PortfolioType.GROWTH: 'Fundamental and technical ratings for a growth portfolio.',
+    PortfolioType.VALUE: 'Fundamental and technical ratings for a value portfolio.',
+    PortfolioType.QUALITY: 'Fundamental and technical ratings for a quality portfolio.',
 }
 OUTLOOK_DESCRIPTION = 'Label derived from the star rating: 5 = Exceptional, 4 = Very Good, 3 = Good, below 3 = Poor.'
 
@@ -108,13 +115,31 @@ def most_common(counts: dict) -> list:
 
 
 def finite_or_none(value):
-    return value if value is None or isfinite(value) else None
+    """Numbers that are not finite become None; text (an outlook colour) is kept as it is."""
+    return value if value is None or isinstance(value, str) or isfinite(value) else None
 
 
 # Search: metric values older than this are not used (keeps annual filers, drops stale data).
 METRIC_MAX_AGE_MONTHS = 15
 # Amount metrics are compared only for companies that report in USD (there is no exchange-rate table).
 AMOUNT_UNITS = {CURRENCY, CURRENCY_PER_SHARE}
+# Technical metric columns, read from the performance table (alias t), one row per instrument.
+TECHNICAL_COLUMN_SQL = {
+    'Beta': 'CAST(t.beta AS double)',
+    'RSI': 'CAST(t.rsi AS double)',
+    'PctReturn': 'CAST(t.pctreturn AS double)',
+    'MaxFall': 'CAST(t.maxfall AS double)',
+    'JensensAlpha': 'CAST(t.alpha_benchmark AS double)',
+    'DurationAvgReturn': 'CAST(t.durationavgreturn AS double)',
+    'SharpeRatio': 'CAST(t.sharp AS double)',
+    'TrackingError': 'CAST(t.trackingerror_benchmark AS double)',
+    # Alpha is in percent and tracking error is a fraction (it is built from alpha / 100).
+    'InformationRatio': ('CASE WHEN t.trackingerror_benchmark <> 0 THEN round('
+                         '(CAST(t.alpha_benchmark AS double) / 100) / CAST(t.trackingerror_benchmark AS double), 4) END'),
+    'MarginalVaR': 'CAST(t.marginalvar AS double)',
+    'AvgVolume': 'CAST(t.avgvolume AS double)',
+    'Slope': 'CAST(t.slope AS double)',
+}
 
 
 def sql_literal(text: str) -> str:
@@ -173,28 +198,51 @@ def portfolio_type_definitions() -> list:
                                     IsDefault=t == DEFAULT_PORTFOLIO_TYPE) for t in PortfolioType]
 
 
-def instrument_source_sql(star_column: str, metrics: list) -> str:
+def outlook_sql(star: str) -> str:
+    """Label for a star column: the same labels as ninja_trader_instrument_ranking_final."""
+    return (f"CASE WHEN {star} = 5 THEN 'Exceptional' WHEN {star} = 4 THEN 'Very Good' "
+            f"WHEN {star} = 3 THEN 'Good' WHEN {star} < 3 THEN 'Poor' END")
+
+
+def instrument_source_sql(portfolio: PortfolioType, metrics: list) -> str:
     """SQL for one row per ranked instrument: the table the compiled search query reads.
-    Columns: Instrument, InstrumentName (filled later), InstrumentType, Sector, FundamentalRank,
-    FundamentalOutlook, and one column per requested metric (latest value per instrument)."""
-    if star_column not in PORTFOLIO_STAR_COLUMNS.values():
-        raise ValueError(f'Unknown star column: {star_column}')
-    star = f'r.{star_column}'
+    Columns: Instrument, InstrumentName (filled later), InstrumentType, Sector, a rank and an outlook
+    for each ranking type (stars chosen by the portfolio type), and one column per requested metric."""
+    portfolio = PortfolioType(portfolio)
     sector = ('CASE p.sector ' + ' '.join(f'WHEN {sql_literal(k)} THEN {sql_literal(v)}'
                                           for k, v in SECTOR_NORMALIZATION.items()) + ' ELSE p.sector END')
-    # Same labels as ninja_trader_instrument_ranking_final.
-    outlook = (f"CASE WHEN {star} = 5 THEN 'Exceptional' WHEN {star} = 4 THEN 'Very Good' "
-               f"WHEN {star} = 3 THEN 'Good' WHEN {star} < 3 THEN 'Poor' END")
     columns = ['p.symbol AS "Instrument"', 'CAST(NULL AS varchar) AS "InstrumentName"',
-               'p.producttype AS "InstrumentType"', f'{sector} AS "Sector"',
-               f'{star} AS "FundamentalRank"', f'{outlook} AS "FundamentalOutlook"']
+               'p.producttype AS "InstrumentType"', f'{sector} AS "Sector"']
+    for ranking in RANKING_ORDER:
+        star = f'r.{RANKING_STAR_COLUMNS[ranking][portfolio]}'
+        columns += [f'{star} AS "{ranking.value}Rank"', f'{outlook_sql(star)} AS "{ranking.value}Outlook"']
     joins = ''
+    for m in metrics:
+        quote_identifier(m.ColumnName)  # checks the name is a plain identifier
+    technical = [m for m in metrics if m.Category == MetricCategory.TECHNICAL]
+    qualitative = [m for m in metrics if m.Category == MetricCategory.QUALITATIVE]
+    metrics = [m for m in metrics if m.Category == MetricCategory.FUNDAMENTAL]
+    if technical:
+        columns += [f'{TECHNICAL_COLUMN_SQL[m.ColumnName]} AS "{m.ColumnName}"' for m in technical]
+        joins += (f' LEFT JOIN {PERFORMANCE_TABLE} t ON t.levelname = p.symbol'
+                  ' AND CAST(t.investorid AS varchar) = CAST(p.investorid AS varchar)')
+    if qualitative:
+        # One row per instrument: the latest asof_date, then the latest run (created_at) if a date was scored twice.
+        # Scores are rounded to 4 decimals like the other metric values; colours are compared in lower case.
+        scores = ', '.join((f'lower(trim({QUALITATIVE_COLUMNS[m.ColumnName]}))' if m.SupportedColours else
+                            f'round(CAST({QUALITATIVE_COLUMNS[m.ColumnName]} AS double), 4)') + f' AS "{m.ColumnName}"'
+                           for m in qualitative)
+        sources = ', '.join(dict.fromkeys(QUALITATIVE_COLUMNS[m.ColumnName] for m in qualitative))
+        latest = (f'SELECT symbol, {scores} FROM (SELECT symbol, {sources}, ROW_NUMBER() OVER '
+                  f'(PARTITION BY symbol ORDER BY asof_date DESC, created_at DESC) AS rn FROM {QUAL_SCORES_TABLE}) WHERE rn = 1')
+        columns += [f'qv."{m.ColumnName}" AS "{m.ColumnName}"' for m in qualitative]
+        joins += f' LEFT JOIN ({latest}) qv ON qv.symbol = p.symbol'
     if metrics:
-        for m in metrics:
-            quote_identifier(m.ColumnName)  # checks the name is a plain identifier
         names = ', '.join(sql_literal(m.ColumnName) for m in metrics)
         # Latest value of each metric per instrument, within the age limit.
-        latest = ('SELECT symbol, metric, value FROM (SELECT symbol, metric, value, ROW_NUMBER() OVER '
+        # The table stores values as REAL (about 7 digits: 0.2 is 0.20000000298...), so each value is
+        # converted to double and rounded to 4 decimals; otherwise "> 0.2" would match a stored 0.2.
+        latest = ('SELECT symbol, metric, round(CAST(value AS double), 4) AS value FROM (SELECT symbol, metric, value, ROW_NUMBER() OVER '
                   '(PARTITION BY symbol, metric ORDER BY endperiod DESC) AS rn '
                   f'FROM {METRICS_TABLE} WHERE metric IN ({names}) '
                   f"AND endperiod >= date_add('month', -{METRIC_MAX_AGE_MONTHS}, current_date)) WHERE rn = 1")
@@ -213,7 +261,7 @@ def instrument_source_sql(star_column: str, metrics: list) -> str:
             currency_join = f' LEFT JOIN ({currency}) rc ON rc.symbol = l.symbol'
         values = f'SELECT l.symbol, {", ".join(pivots)} FROM ({latest}) l{currency_join} GROUP BY l.symbol'
         columns += [f'mv."{m.ColumnName}" AS "{m.ColumnName}"' for m in metrics]
-        joins = f' LEFT JOIN ({values}) mv ON mv.symbol = p.symbol'
+        joins += f' LEFT JOIN ({values}) mv ON mv.symbol = p.symbol'
     return (f'SELECT {", ".join(columns)} FROM {APPROVED_PRODUCTS_TABLE} p '
             f'JOIN {RANKING_TABLE} r ON r.symbol = p.symbol{joins}')
 
@@ -253,12 +301,21 @@ class AthenaRepository:
     def metrics(self):
         in_table = {r['metric'] for r in run_query(f'SELECT DISTINCT metric FROM {METRICS_TABLE} WHERE metric IS NOT NULL')}
         result = []
-        for definition in METRIC_CATALOG:
+        for definition in FUNDAMENTAL_CATALOG:
             if definition.ColumnName in in_table:
                 result.append(definition)
             else:  # no data for this metric
                 result.append(definition.model_copy(update={'Availability': MetricAvailability.DISABLED}))
-        unknown = sorted(in_table - {d.ColumnName for d in METRIC_CATALOG})
+        result += TECHNICAL_CATALOG  # fixed columns of the performance table, one row per instrument
+        # Qualitative: a score is searchable only once the scores table has values for it.
+        counts = run_query('SELECT ' + ', '.join(f'COUNT({source}) AS "{column}"' for column, source in QUALITATIVE_COLUMNS.items())
+                           + f' FROM {QUAL_SCORES_TABLE}')[0]
+        for definition in QUALITATIVE_CATALOG:
+            if counts.get(definition.ColumnName.lower(), counts.get(definition.ColumnName)):
+                result.append(definition)
+            else:  # no scores yet
+                result.append(definition.model_copy(update={'Availability': MetricAvailability.DISABLED}))
+        unknown = sorted(in_table - {d.ColumnName for d in FUNDAMENTAL_CATALOG})
         if unknown:
             log.warning('Metrics in %s but not in metric_catalog.py (left out): %s', METRICS_TABLE, unknown)
         # New metrics saved by the chatbot (inactive dictionary rows) are listed as Pending.
@@ -281,30 +338,34 @@ class AthenaRepository:
                 pending[code] = definition
         return result + [pending[k] for k in sorted(pending)]
     def rankings(self):
-        # Search uses the Fundamental ranking only (one star column per portfolio type).
-        columns = list(PORTFOLIO_STAR_COLUMNS.values())
+        # Three rankings. Stars come from the ranking table; labels from the final ranking view.
+        columns = sorted({c for per_type in RANKING_STAR_COLUMNS.values() for c in per_type.values()})
         scale = run_query('SELECT ' + ', '.join(f'MIN({c}) AS min_{c}, MAX({c}) AS max_{c}' for c in columns)
                           + f' FROM {RANKING_TABLE}')[0]
         labels = {r['label'] for r in run_query(
-            f'SELECT DISTINCT fundamentalrank AS label FROM {RANKING_LABEL_VIEW} WHERE fundamentalrank IS NOT NULL')}
+            f'SELECT DISTINCT label FROM (SELECT fundamentalrank AS label FROM {RANKING_LABEL_VIEW}'
+            f' UNION ALL SELECT technicalrank FROM {RANKING_LABEL_VIEW}'
+            f' UNION ALL SELECT qualitativerank FROM {RANKING_LABEL_VIEW}) WHERE label IS NOT NULL')}
         unknown = sorted(labels - {o.value for o in RankingOutlook})
         if unknown:
             raise ValueError(f'Unexpected ranking labels in {RANKING_LABEL_VIEW}: {unknown}')
         outlooks = [o for o in RankingOutlook if o.value in labels]
-        lows = [scale[f'min_{c}'] for c in columns if scale[f'min_{c}'] is not None]
-        highs = [scale[f'max_{c}'] for c in columns if scale[f'max_{c}'] is not None]
-        if not lows:
-            raise ValueError(f'No Fundamental star ratings in {RANKING_TABLE}')
-        low, high = min(lows), max(highs)
-        fundamental = RankingType.FUNDAMENTAL
-        return [
-            RankingDefinition(Ranking=fundamental, ColumnName='FundamentalRank', MinimumRank=float(low),
-                              MaximumRank=float(high), HigherRankIsBetter=True,
-                              Description=f'Fundamental star rating from {low} to {high}; higher is better. '
-                                          'Depends on the portfolio type (Balanced if none is given).'),
-            RankingDefinition(Ranking=fundamental, ColumnName='FundamentalOutlook',
-                              SupportedOutlooks=outlooks, Description=OUTLOOK_DESCRIPTION),
-        ]
+        result = []
+        for ranking in RANKING_ORDER:
+            cols = sorted(set(RANKING_STAR_COLUMNS[ranking].values()))
+            lows = [scale[f'min_{c}'] for c in cols if scale[f'min_{c}'] is not None]
+            highs = [scale[f'max_{c}'] for c in cols if scale[f'max_{c}'] is not None]
+            if not lows:
+                raise ValueError(f'No {ranking.value} star ratings in {RANKING_TABLE}')
+            low, high = min(lows), max(highs)
+            scope = ('Same for every portfolio type.' if len(cols) == 1
+                     else 'Depends on the portfolio type (Balanced if none is given).')
+            result.append(RankingDefinition(Ranking=ranking, ColumnName=f'{ranking.value}Rank', MinimumRank=float(low),
+                                            MaximumRank=float(high), HigherRankIsBetter=True,
+                                            Description=f'{ranking.value} star rating from {low} to {high}; higher is better. {scope}'))
+            result.append(RankingDefinition(Ranking=ranking, ColumnName=f'{ranking.value}Outlook',
+                                            SupportedOutlooks=outlooks, Description=OUTLOOK_DESCRIPTION))
+        return result
 
     def portfolio_types(self):
         return portfolio_type_definitions()
@@ -420,7 +481,7 @@ class AthenaRepository:
         body, limit, offset = match.group(1), int(match.group(2)), int(match.group(3))
         available = {m.ColumnName: m for m in self.metrics() if m.Availability == MetricAvailability.AVAILABLE}
         wanted = [available[c] for c in query.ExpectedColumns if c in available]
-        source = instrument_source_sql(PORTFOLIO_STAR_COLUMNS[request.PortfolioType], wanted)
+        source = instrument_source_sql(request.PortfolioType, wanted)
         # Athena puts OFFSET before LIMIT.
         sql = f'WITH "InstrumentRankingAndAnalysis" AS ({source}) {body} OFFSET {offset} LIMIT {limit}'
         rows = run_query(sql, [p.ParameterValue for p in query.Parameters], max_rows=limit)
@@ -683,16 +744,24 @@ def compile_query(request: InstrumentSearchAgentInput) -> InstrumentSearchQuery:
             m=metrics.get(f.MetricId)
             if m is None or (m.MetricName,m.ColumnName,m.Unit)!=(f.MetricName,f.ColumnName,f.Unit) or (f.Period is not None and f.Period!=m.DefaultTimePeriod): raise ValueError('Invalid metric')
             if m.ColumnName not in columns: columns.append(m.ColumnName)
-            p,v=numeric(quote_identifier(m.ColumnName),f.Criteria,f.Threshold,f.UpperThreshold)
-            # Metric filters apply to stocks only; ETFs are matched on rank (and sector) only.
-            other_parts.append(f"(\"InstrumentType\" = 'ETF' OR {p})"); other_values.extend(v)
+            if m.SupportedColours:  # a colour metric: only = or != one of its colours
+                if not isinstance(f.Threshold,OutlookColour) or f.Threshold not in m.SupportedColours: raise ValueError('Invalid colour')
+                p,v=numeric(quote_identifier(m.ColumnName),f.Criteria,f.Threshold.value,None)
+            else:
+                if isinstance(f.Threshold,OutlookColour): raise ValueError('Colour on a numeric metric')
+                p,v=numeric(quote_identifier(m.ColumnName),f.Criteria,f.Threshold,f.UpperThreshold)
+            # An ETF without a value for a fundamental metric is matched on rank (and sector) only.
+            # ETFs that have the value (and all technical metrics) are filtered like stocks.
+            if m.Category == MetricCategory.FUNDAMENTAL:
+                p = f"((\"InstrumentType\" = 'ETF' AND {quote_identifier(m.ColumnName)} IS NULL) OR {p})"
+            other_parts.append(p); other_values.extend(v)
         elif isinstance(f,InstrumentSearchFinding):
             if any(not s or len(s)>64 for s in f.Instruments): raise ValueError('Invalid symbol')
             p,v=in_list('"Instrument"',f.Instruments); other_parts.append(p); other_values.extend(v)
     if not rank_parts: raise ValueError('Mandatory ranking missing')
     order='"Instrument"'
     if request.SortColumn:
-        allowed={r.ColumnName for r in ranks}|set(metrics)
+        allowed={r.ColumnName for r in ranks}|{c for c,m in metrics.items() if not m.SupportedColours}  # colours don't sort
         if request.SortColumn not in allowed: raise ValueError('Unrecognized sort column')
         if request.SortColumn not in columns: columns.append(request.SortColumn)
         direction='DESC' if request.SortDescending else 'ASC'
