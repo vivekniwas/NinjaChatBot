@@ -118,6 +118,8 @@ def test_save_and_read_back_on_sample_table(monkeypatch):
                 'priority INT, role VARCHAR, is_active VARCHAR, notes VARCHAR)')
     con.execute("INSERT INTO ninja_trader_fcf_component_dictionary VALUES ('netincomeloss', 'NETINCOME', 1, 'primary', 'Y', 'Primary GAAP NI')")
     con.execute('CREATE TABLE ninja_trader_fundamental_metrics (metric VARCHAR)')
+    con.execute('CREATE TABLE bedrock_pillar_scores_tabular_iceberg (p1score DOUBLE, p2score DOUBLE, p3score DOUBLE, '
+                'p4score DOUBLE, p5score DOUBLE, weightedscore DECIMAL(10, 4))')  # empty: qualitative metrics Disabled
     con.executemany('INSERT INTO ninja_trader_fundamental_metrics VALUES (?)', [(m.ColumnName,) for m in METRIC_CATALOG])
 
     def run(sql, params=(), **kwargs):

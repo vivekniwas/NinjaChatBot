@@ -4,7 +4,8 @@ import logging
 import re
 
 import tools
-from metric_catalog import FRACTION, FUNDAMENTAL_CATALOG, METRIC_CATALOG, TECHNICAL_CATALOG
+from metric_catalog import (FRACTION, FUNDAMENTAL_CATALOG, METRIC_CATALOG, QUALITATIVE_CATALOG, QUALITATIVE_COLUMNS,
+                            TECHNICAL_CATALOG)
 from schemas import MetricAvailability, TimePeriod
 
 # The 49 metric names exactly as they appear in ninja_trader_fundamental_metrics (14 Dec 2026).
@@ -29,8 +30,8 @@ def test_catalog_matches_table_exactly():
 
 
 def test_catalog_entries_are_consistent():
-    assert len({d.MetricId for d in METRIC_CATALOG}) == len(METRIC_CATALOG) == 61
-    assert len({d.MetricName.casefold() for d in METRIC_CATALOG}) == 61
+    assert len({d.MetricId for d in METRIC_CATALOG}) == len(METRIC_CATALOG) == 67
+    assert len({d.MetricName.casefold() for d in METRIC_CATALOG}) == 67
     for d in FUNDAMENTAL_CATALOG:
         assert d.MetricId == d.ColumnName
         assert re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', d.ColumnName)  # same rule as quote_identifier
@@ -55,10 +56,12 @@ def test_only_working_capital_is_disabled():
     assert disabled == {'WorkingCapital', 'WorkingCapital_YoY_Growth'}
 
 
-def fake_athena(in_table, pending_rows=()):
+def fake_athena(in_table, pending_rows=(), scored=()):
     def run(sql, params=(), **k):
         if 'DISTINCT metric' in sql:
             return [{'metric': m} for m in in_table]
+        if 'bedrock_pillar_scores_tabular_iceberg' in sql:   # COUNT of each score column (Athena: lower-case names)
+            return [{c.lower(): (2099 if c in scored else 0) for c in QUALITATIVE_COLUMNS}]
         if tools.DICTIONARY_TABLE in sql:
             return list(pending_rows)
         raise AssertionError(f'unexpected SQL: {sql}')
@@ -71,7 +74,7 @@ def test_metrics_follows_the_table(monkeypatch, caplog):
     with caplog.at_level(logging.WARNING):
         result = tools.AthenaRepository().metrics()
     by = {d.ColumnName: d for d in result}
-    assert len(result) == 61 and 'BrandNewMetric' not in by
+    assert len(result) == 67 and 'BrandNewMetric' not in by
     assert by['Inventory'].Availability == MetricAvailability.DISABLED  # no data
     assert by['Revenue'].Availability == MetricAvailability.AVAILABLE
     assert 'BrandNewMetric' in caplog.text
@@ -83,7 +86,7 @@ def test_get_available_metrics_tool(monkeypatch):
     monkeypatch.setattr(tools, 'run_query', fake_athena(TABLE_METRICS))
     monkeypatch.setattr(tools, 'repository', lambda: tools.AthenaRepository())
     out = json.loads(tools.GetAvailableMetrics())
-    assert len(out) == 61 and {'MetricId', 'MetricName', 'Description', 'ColumnName', 'Unit'} <= set(out[0])
+    assert len(out) == 67 and {'MetricId', 'MetricName', 'Description', 'ColumnName', 'Unit'} <= set(out[0])
 
 
 def test_metrics_lists_pending_definitions(monkeypatch, caplog):
@@ -114,3 +117,33 @@ def test_technical_metrics():
     # No technical name or alias is also used by a fundamental metric.
     fundamental = {n.casefold() for d in FUNDAMENTAL_CATALOG for n in [d.MetricName, *d.Aliases]}
     assert not fundamental & {n.casefold() for d in TECHNICAL_CATALOG for n in [d.MetricName, *d.Aliases]}
+
+
+def test_qualitative_metrics():
+    by = {d.ColumnName: d for d in QUALITATIVE_CATALOG}
+    # p1-p5 order checked against the website's Qualitative tab (NVDA, 31 Dec 2026).
+    assert [(c, by[c].MetricName) for c in QUALITATIVE_COLUMNS] == [
+        ('CompetitiveStrategy', 'Competitive & Strategy Score'), ('ReputationSentiment', 'Reputation & Sentiment Score'),
+        ('OperationalResilience', 'Operational Resilience Score'), ('RegulatoryLegal', 'Regulatory & Legal Score'),
+        ('GovernanceIntegrity', 'Governance & Integrity Score'), ('OverallQualitativeScore', 'Overall Qualitative Score')]
+    assert list(QUALITATIVE_COLUMNS.values()) == ['p1score', 'p2score', 'p3score', 'p4score', 'p5score', 'weightedscore']
+    assert {d.Category.value for d in QUALITATIVE_CATALOG} == {'Qualitative'} and {d.Unit for d in QUALITATIVE_CATALOG} == {'Score'}
+    assert 'Governance Score' in by['GovernanceIntegrity'].Aliases
+    assert all('1 to 5' in d.Description and d.DefaultTimePeriod is None for d in QUALITATIVE_CATALOG)
+    assert all(re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', d.ColumnName) for d in QUALITATIVE_CATALOG)
+    # No qualitative name or alias is also used by another metric.
+    others = {n.casefold() for d in FUNDAMENTAL_CATALOG + TECHNICAL_CATALOG for n in [d.MetricName, *d.Aliases]}
+    assert not others & {n.casefold() for d in QUALITATIVE_CATALOG for n in [d.MetricName, *d.Aliases]}
+
+
+def test_qualitative_metrics_follow_the_scores_table(monkeypatch):
+    # Empty table: every qualitative metric is Disabled.
+    monkeypatch.setattr(tools, 'run_query', fake_athena(TABLE_METRICS))
+    result = {d.ColumnName: d for d in tools.AthenaRepository().metrics()}
+    assert all(result[c].Availability == MetricAvailability.DISABLED for c in QUALITATIVE_COLUMNS)
+    # Columns with values switch on; a column with no values stays Disabled.
+    scored = [c for c in QUALITATIVE_COLUMNS if c != 'OverallQualitativeScore']
+    monkeypatch.setattr(tools, 'run_query', fake_athena(TABLE_METRICS, scored=scored))
+    result = {d.ColumnName: d for d in tools.AthenaRepository().metrics()}
+    assert result['OverallQualitativeScore'].Availability == MetricAvailability.DISABLED
+    assert all(result[c].Availability == MetricAvailability.AVAILABLE for c in scored)

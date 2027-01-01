@@ -156,6 +156,41 @@ def build_technical_catalog() -> list[MetricDefinition]:
             for column, name, description, unit, aliases in TECHNICAL_METRICS]
 
 
+# Qualitative metrics: bedrock_pillar_scores_tabular_iceberg, one row per symbol (and asof_date), with the five
+# pillar scores in p1score..p5score and the overall weighted score. The p1-p5 order was checked against the website's
+# Qualitative tab (NVDA, 31 Dec 2026: A 3.32, B 2.79, C 2.40, D 2.77, E 2.73, Overall Weighted 2.88). On that tab,
+# 5 is the most positive news and 1 the most negative on every pillar, and 3 is neutral.
+QUAL_SCORES_TABLE = 'bedrock_pillar_scores_tabular_iceberg'
+SCORE = 'Score'                          # 1 to 5
+_SCALE = '1 to 5: 5 is the most positive news, 1 the most negative, and 3 is neutral (also used when there is not enough news).'
+
+# Column name, column in the table, display name, what it covers, aliases.
+QUALITATIVE_METRICS = [
+    ('CompetitiveStrategy', 'p1score', 'Competitive & Strategy Score', 'competitive position and strategy',
+     ['Competitive & Strategy', 'Competitive Score', 'Strategy Score']),
+    ('ReputationSentiment', 'p2score', 'Reputation & Sentiment Score', 'reputation and investor sentiment',
+     ['Reputation & Sentiment', 'Reputation Score']),
+    ('OperationalResilience', 'p3score', 'Operational Resilience Score', 'operational resilience',
+     ['Operational Resilience', 'Resilience Score', 'Operations Score']),
+    ('RegulatoryLegal', 'p4score', 'Regulatory & Legal Score', 'regulatory and legal matters (a low score means more risk)',
+     ['Regulatory & Legal', 'Regulatory Score', 'Legal Score']),
+    ('GovernanceIntegrity', 'p5score', 'Governance & Integrity Score', 'governance and integrity of management',
+     ['Governance & Integrity', 'Governance Score', 'Integrity Score']),
+    ('OverallQualitativeScore', 'weightedscore', 'Overall Qualitative Score', 'all five pillars together (weighted)',
+     ['Overall Weighted', 'Overall Weighted Score', 'Weighted Qualitative Score']),
+]
+QUALITATIVE_COLUMNS = {column: source for column, source, _, _, _ in QUALITATIVE_METRICS}
+
+
+def build_qualitative_catalog() -> list[MetricDefinition]:
+    return [MetricDefinition(MetricId=column, MetricName=name, ColumnName=column, Unit=SCORE,
+                             Description=f'News-based score for {covers}, from the latest scoring date. {_SCALE}',
+                             Aliases=[a for a in dict.fromkeys(aliases) if a.casefold() != name.casefold()],
+                             Category=MetricCategory.QUALITATIVE)
+            for column, _, name, covers, aliases in QUALITATIVE_METRICS]
+
+
 FUNDAMENTAL_CATALOG = build_catalog()
 TECHNICAL_CATALOG = build_technical_catalog()
-METRIC_CATALOG = FUNDAMENTAL_CATALOG + TECHNICAL_CATALOG
+QUALITATIVE_CATALOG = build_qualitative_catalog()
+METRIC_CATALOG = FUNDAMENTAL_CATALOG + TECHNICAL_CATALOG + QUALITATIVE_CATALOG

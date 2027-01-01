@@ -18,7 +18,8 @@ from athena_client import run_insert, run_query
 from math import isfinite
 import logging
 from metric_catalog import (CURRENCY, CURRENCY_PER_SHARE, FUNDAMENTAL_CATALOG, METRIC_CATALOG, METRICS_TABLE,
-                            PERFORMANCE_TABLE, TECHNICAL_CATALOG)
+                            PERFORMANCE_TABLE, QUAL_SCORES_TABLE, QUALITATIVE_CATALOG, QUALITATIVE_COLUMNS,
+                            TECHNICAL_CATALOG)
 
 log = logging.getLogger(__name__)
 
@@ -218,11 +219,21 @@ def instrument_source_sql(portfolio: PortfolioType, metrics: list) -> str:
     for m in metrics:
         quote_identifier(m.ColumnName)  # checks the name is a plain identifier
     technical = [m for m in metrics if m.Category == MetricCategory.TECHNICAL]
+    qualitative = [m for m in metrics if m.Category == MetricCategory.QUALITATIVE]
     metrics = [m for m in metrics if m.Category == MetricCategory.FUNDAMENTAL]
     if technical:
         columns += [f'{TECHNICAL_COLUMN_SQL[m.ColumnName]} AS "{m.ColumnName}"' for m in technical]
         joins += (f' LEFT JOIN {PERFORMANCE_TABLE} t ON t.levelname = p.symbol'
                   ' AND CAST(t.investorid AS varchar) = CAST(p.investorid AS varchar)')
+    if qualitative:
+        # One row per instrument: the latest asof_date, then the latest run (created_at) if a date was scored twice.
+        # Scores are rounded to 4 decimals like the other metric values.
+        scores = ', '.join(f'round(CAST({QUALITATIVE_COLUMNS[m.ColumnName]} AS double), 4) AS "{m.ColumnName}"' for m in qualitative)
+        sources = ', '.join(dict.fromkeys(QUALITATIVE_COLUMNS[m.ColumnName] for m in qualitative))
+        latest = (f'SELECT symbol, {scores} FROM (SELECT symbol, {sources}, ROW_NUMBER() OVER '
+                  f'(PARTITION BY symbol ORDER BY asof_date DESC, created_at DESC) AS rn FROM {QUAL_SCORES_TABLE}) WHERE rn = 1')
+        columns += [f'qv."{m.ColumnName}" AS "{m.ColumnName}"' for m in qualitative]
+        joins += f' LEFT JOIN ({latest}) qv ON qv.symbol = p.symbol'
     if metrics:
         names = ', '.join(sql_literal(m.ColumnName) for m in metrics)
         # Latest value of each metric per instrument, within the age limit.
@@ -293,6 +304,14 @@ class AthenaRepository:
             else:  # no data for this metric
                 result.append(definition.model_copy(update={'Availability': MetricAvailability.DISABLED}))
         result += TECHNICAL_CATALOG  # fixed columns of the performance table, one row per instrument
+        # Qualitative: a score is searchable only once the scores table has values for it.
+        counts = run_query('SELECT ' + ', '.join(f'COUNT({source}) AS "{column}"' for column, source in QUALITATIVE_COLUMNS.items())
+                           + f' FROM {QUAL_SCORES_TABLE}')[0]
+        for definition in QUALITATIVE_CATALOG:
+            if counts.get(definition.ColumnName.lower(), counts.get(definition.ColumnName)):
+                result.append(definition)
+            else:  # no scores yet
+                result.append(definition.model_copy(update={'Availability': MetricAvailability.DISABLED}))
         unknown = sorted(in_table - {d.ColumnName for d in FUNDAMENTAL_CATALOG})
         if unknown:
             log.warning('Metrics in %s but not in metric_catalog.py (left out): %s', METRICS_TABLE, unknown)

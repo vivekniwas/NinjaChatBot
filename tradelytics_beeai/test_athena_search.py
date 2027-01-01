@@ -246,3 +246,23 @@ def test_search_sql_runs_correctly_on_sample_data(athena, monkeypatch):
     assert [r.Instrument for r in tech_search([metric_finding('SharpeRatio', '>', 0), metric_finding('Revenue_YoY_Growth', '>', 0.2),
                                               {'Type': 'Sector', 'SectorNames': ['Information Technology']}], rank=4)] == ['AAA']
     assert ir['DDD'] == -0.66   # rounded to 4 decimals in SQL
+
+    # Qualitative metrics: one row per instrument in bedrock_pillar_scores_tabular_iceberg (p1-p5 and the weighted
+    # score). The latest asof_date is used, then the latest run (created_at) if a date was scored twice.
+    con.execute('CREATE TABLE bedrock_pillar_scores_tabular_iceberg (symbol VARCHAR, asof_date DATE, p1score DOUBLE, p2score DOUBLE, '
+                'p3score DOUBLE, p4score DOUBLE, p5score DOUBLE, created_at DATE, weightedscore DECIMAL(10, 4))')
+    d1, d2 = today - timedelta(days=20), today - timedelta(days=10)
+    scores = [('AAA', d1, 2.0, 3.0, 3.0, 3.0, 4.0, d1, 3.0),                 # older date: not used
+              ('AAA', d2, 4.0, 3.0, 3.0, 3.0, 2.0, d2, 3.1),                 # same date scored twice: the later run wins
+              ('AAA', d2, 5.0, 3.0, 3.0, 3.0, 2.0, today, 3.2),
+              ('EEE', d2, 3.0, 3.0, 3.0, 3.0, 5.0, d2, 3.4),                 # an ETF with scores
+              ('FFF', d2, 3.0, 3.0, 3.0, 3.0, 4.15789473684, d2, 3.5)]      # rounded to 4 decimals: 4.1579
+    con.executemany('INSERT INTO bedrock_pillar_scores_tabular_iceberg VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)', scores)
+    # DDD (ETF) has no scores, so it is left out: qualitative filters apply to ETFs like technical ones.
+    governance = tech_search([metric_finding('GovernanceIntegrity', '>=', 3)])
+    assert [(r.Instrument, r.MetricValues['Governance & Integrity Score']) for r in governance] == [('EEE', 5.0), ('FFF', 4.1579)]
+    competitive = tech_search([metric_finding('CompetitiveStrategy', '>=', 5), metric_finding('GovernanceIntegrity', '<', 3)])
+    assert [(r.Instrument, r.MetricValues) for r in competitive] == [
+        ('AAA', {'Competitive & Strategy Score': 5.0, 'Governance & Integrity Score': 2.0})]
+    overall = tech_search([metric_finding('OverallQualitativeScore', '>', 3.3)])
+    assert [(r.Instrument, r.MetricValues['Overall Qualitative Score']) for r in overall] == [('EEE', 3.4), ('FFF', 3.5)]
