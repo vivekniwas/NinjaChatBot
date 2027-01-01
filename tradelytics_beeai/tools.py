@@ -115,7 +115,8 @@ def most_common(counts: dict) -> list:
 
 
 def finite_or_none(value):
-    return value if value is None or isfinite(value) else None
+    """Numbers that are not finite become None; text (an outlook colour) is kept as it is."""
+    return value if value is None or isinstance(value, str) or isfinite(value) else None
 
 
 # Search: metric values older than this are not used (keeps annual filers, drops stale data).
@@ -227,8 +228,10 @@ def instrument_source_sql(portfolio: PortfolioType, metrics: list) -> str:
                   ' AND CAST(t.investorid AS varchar) = CAST(p.investorid AS varchar)')
     if qualitative:
         # One row per instrument: the latest asof_date, then the latest run (created_at) if a date was scored twice.
-        # Scores are rounded to 4 decimals like the other metric values.
-        scores = ', '.join(f'round(CAST({QUALITATIVE_COLUMNS[m.ColumnName]} AS double), 4) AS "{m.ColumnName}"' for m in qualitative)
+        # Scores are rounded to 4 decimals like the other metric values; colours are compared in lower case.
+        scores = ', '.join((f'lower(trim({QUALITATIVE_COLUMNS[m.ColumnName]}))' if m.SupportedColours else
+                            f'round(CAST({QUALITATIVE_COLUMNS[m.ColumnName]} AS double), 4)') + f' AS "{m.ColumnName}"'
+                           for m in qualitative)
         sources = ', '.join(dict.fromkeys(QUALITATIVE_COLUMNS[m.ColumnName] for m in qualitative))
         latest = (f'SELECT symbol, {scores} FROM (SELECT symbol, {sources}, ROW_NUMBER() OVER '
                   f'(PARTITION BY symbol ORDER BY asof_date DESC, created_at DESC) AS rn FROM {QUAL_SCORES_TABLE}) WHERE rn = 1')
@@ -741,7 +744,12 @@ def compile_query(request: InstrumentSearchAgentInput) -> InstrumentSearchQuery:
             m=metrics.get(f.MetricId)
             if m is None or (m.MetricName,m.ColumnName,m.Unit)!=(f.MetricName,f.ColumnName,f.Unit) or (f.Period is not None and f.Period!=m.DefaultTimePeriod): raise ValueError('Invalid metric')
             if m.ColumnName not in columns: columns.append(m.ColumnName)
-            p,v=numeric(quote_identifier(m.ColumnName),f.Criteria,f.Threshold,f.UpperThreshold)
+            if m.SupportedColours:  # a colour metric: only = or != one of its colours
+                if not isinstance(f.Threshold,OutlookColour) or f.Threshold not in m.SupportedColours: raise ValueError('Invalid colour')
+                p,v=numeric(quote_identifier(m.ColumnName),f.Criteria,f.Threshold.value,None)
+            else:
+                if isinstance(f.Threshold,OutlookColour): raise ValueError('Colour on a numeric metric')
+                p,v=numeric(quote_identifier(m.ColumnName),f.Criteria,f.Threshold,f.UpperThreshold)
             # An ETF without a value for a fundamental metric is matched on rank (and sector) only.
             # ETFs that have the value (and all technical metrics) are filtered like stocks.
             if m.Category == MetricCategory.FUNDAMENTAL:
@@ -753,7 +761,7 @@ def compile_query(request: InstrumentSearchAgentInput) -> InstrumentSearchQuery:
     if not rank_parts: raise ValueError('Mandatory ranking missing')
     order='"Instrument"'
     if request.SortColumn:
-        allowed={r.ColumnName for r in ranks}|set(metrics)
+        allowed={r.ColumnName for r in ranks}|{c for c,m in metrics.items() if not m.SupportedColours}  # colours don't sort
         if request.SortColumn not in allowed: raise ValueError('Unrecognized sort column')
         if request.SortColumn not in columns: columns.append(request.SortColumn)
         direction='DESC' if request.SortDescending else 'ASC'

@@ -30,8 +30,8 @@ def test_catalog_matches_table_exactly():
 
 
 def test_catalog_entries_are_consistent():
-    assert len({d.MetricId for d in METRIC_CATALOG}) == len(METRIC_CATALOG) == 67
-    assert len({d.MetricName.casefold() for d in METRIC_CATALOG}) == 67
+    assert len({d.MetricId for d in METRIC_CATALOG}) == len(METRIC_CATALOG) == 73
+    assert len({d.MetricName.casefold() for d in METRIC_CATALOG}) == 73
     for d in FUNDAMENTAL_CATALOG:
         assert d.MetricId == d.ColumnName
         assert re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', d.ColumnName)  # same rule as quote_identifier
@@ -74,7 +74,7 @@ def test_metrics_follows_the_table(monkeypatch, caplog):
     with caplog.at_level(logging.WARNING):
         result = tools.AthenaRepository().metrics()
     by = {d.ColumnName: d for d in result}
-    assert len(result) == 67 and 'BrandNewMetric' not in by
+    assert len(result) == 73 and 'BrandNewMetric' not in by
     assert by['Inventory'].Availability == MetricAvailability.DISABLED  # no data
     assert by['Revenue'].Availability == MetricAvailability.AVAILABLE
     assert 'BrandNewMetric' in caplog.text
@@ -86,7 +86,7 @@ def test_get_available_metrics_tool(monkeypatch):
     monkeypatch.setattr(tools, 'run_query', fake_athena(TABLE_METRICS))
     monkeypatch.setattr(tools, 'repository', lambda: tools.AthenaRepository())
     out = json.loads(tools.GetAvailableMetrics())
-    assert len(out) == 67 and {'MetricId', 'MetricName', 'Description', 'ColumnName', 'Unit'} <= set(out[0])
+    assert len(out) == 73 and {'MetricId', 'MetricName', 'Description', 'ColumnName', 'Unit'} <= set(out[0])
 
 
 def test_metrics_lists_pending_definitions(monkeypatch, caplog):
@@ -125,11 +125,23 @@ def test_qualitative_metrics():
     assert [(c, by[c].MetricName) for c in QUALITATIVE_COLUMNS] == [
         ('CompetitiveStrategy', 'Competitive & Strategy Score'), ('ReputationSentiment', 'Reputation & Sentiment Score'),
         ('OperationalResilience', 'Operational Resilience Score'), ('RegulatoryLegal', 'Regulatory & Legal Score'),
-        ('GovernanceIntegrity', 'Governance & Integrity Score'), ('OverallQualitativeScore', 'Overall Qualitative Score')]
-    assert list(QUALITATIVE_COLUMNS.values()) == ['p1score', 'p2score', 'p3score', 'p4score', 'p5score', 'weightedscore']
-    assert {d.Category.value for d in QUALITATIVE_CATALOG} == {'Qualitative'} and {d.Unit for d in QUALITATIVE_CATALOG} == {'Score'}
-    assert 'Governance Score' in by['GovernanceIntegrity'].Aliases
-    assert all('1 to 5' in d.Description and d.DefaultTimePeriod is None for d in QUALITATIVE_CATALOG)
+        ('GovernanceIntegrity', 'Governance & Integrity Score'), ('OverallQualitativeScore', 'Overall Qualitative Score'),
+        ('CompetitiveStrategyOutlook', 'Competitive & Strategy Outlook'), ('ReputationSentimentOutlook', 'Reputation & Sentiment Outlook'),
+        ('OperationalResilienceOutlook', 'Operational Resilience Outlook'), ('RegulatoryLegalOutlook', 'Regulatory & Legal Outlook'),
+        ('GovernanceIntegrityOutlook', 'Governance & Integrity Outlook'), ('OverallQualitativeOutlook', 'Overall Qualitative Outlook')]
+    assert list(QUALITATIVE_COLUMNS.values()) == ['p1score', 'p2score', 'p3score', 'p4score', 'p5score', 'weightedscore',
+                                                  'p1outlook_6m', 'p2outlook_6m', 'p3outlook_6m', 'p4outlook_6m', 'p5outlook_6m',
+                                                  'overalloutlook_6m']
+    scores = [d for d in QUALITATIVE_CATALOG if not d.SupportedColours]
+    colours = [d for d in QUALITATIVE_CATALOG if d.SupportedColours]
+    assert {d.Category.value for d in QUALITATIVE_CATALOG} == {'Qualitative'}
+    assert {d.Unit for d in scores} == {'Score'} and {d.Unit for d in colours} == {'Colour'} and len(colours) == 6
+    assert all([c.value for c in d.SupportedColours] == ['green', 'yellow', 'red'] for d in colours)
+    assert 'Governance Score' in by['GovernanceIntegrity'].Aliases and 'Governance Outlook' in by['GovernanceIntegrityOutlook'].Aliases
+    assert all('1 to 5' in d.Description for d in scores) and all('green (positive)' in d.Description for d in colours)
+    assert all(d.DefaultTimePeriod is None for d in QUALITATIVE_CATALOG)
+    # Numeric metrics outside the qualitative outlooks have no colours.
+    assert not any(d.SupportedColours for d in FUNDAMENTAL_CATALOG + TECHNICAL_CATALOG)
     assert all(re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', d.ColumnName) for d in QUALITATIVE_CATALOG)
     # No qualitative name or alias is also used by another metric.
     others = {n.casefold() for d in FUNDAMENTAL_CATALOG + TECHNICAL_CATALOG for n in [d.MetricName, *d.Aliases]}

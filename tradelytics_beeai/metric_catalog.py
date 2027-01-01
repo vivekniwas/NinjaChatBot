@@ -1,4 +1,4 @@
-from schemas import MetricAvailability, MetricCategory, MetricDefinition, TimePeriod
+from schemas import MetricAvailability, MetricCategory, MetricDefinition, OutlookColour, TimePeriod
 
 METRICS_TABLE = 'ninja_trader_fundamental_metrics'
 
@@ -179,7 +179,24 @@ QUALITATIVE_METRICS = [
     ('OverallQualitativeScore', 'weightedscore', 'Overall Qualitative Score', 'all five pillars together (weighted)',
      ['Overall Weighted', 'Overall Weighted Score', 'Weighted Qualitative Score']),
 ]
-QUALITATIVE_COLUMNS = {column: source for column, source, _, _, _ in QUALITATIVE_METRICS}
+# Outlook colours (p1outlook_6m..p5outlook_6m, overalloutlook_6m): green, yellow or red. In the data the colour follows
+# the score (checked for p1 on 31 Dec 2026: red 2.0-2.67, yellow 3.0-3.5, green 3.56-5.0).
+COLOUR = 'Colour'
+QUALITATIVE_OUTLOOKS = [
+    ('CompetitiveStrategyOutlook', 'p1outlook_6m', 'Competitive & Strategy Outlook', 'competitive position and strategy',
+     ['Competitive Outlook', 'Strategy Outlook']),
+    ('ReputationSentimentOutlook', 'p2outlook_6m', 'Reputation & Sentiment Outlook', 'reputation and investor sentiment',
+     ['Reputation Outlook']),
+    ('OperationalResilienceOutlook', 'p3outlook_6m', 'Operational Resilience Outlook', 'operational resilience',
+     ['Resilience Outlook', 'Operations Outlook']),
+    ('RegulatoryLegalOutlook', 'p4outlook_6m', 'Regulatory & Legal Outlook', 'regulatory and legal matters',
+     ['Regulatory Outlook', 'Legal Outlook']),
+    ('GovernanceIntegrityOutlook', 'p5outlook_6m', 'Governance & Integrity Outlook', 'governance and integrity of management',
+     ['Governance Outlook', 'Integrity Outlook']),
+    ('OverallQualitativeOutlook', 'overalloutlook_6m', 'Overall Qualitative Outlook', 'all five pillars together',
+     ['Overall Outlook', 'Overall Weighted Outlook']),
+]
+QUALITATIVE_COLUMNS = {column: source for column, source, _, _, _ in QUALITATIVE_METRICS + QUALITATIVE_OUTLOOKS}
 
 
 def build_qualitative_catalog() -> list[MetricDefinition]:
@@ -187,7 +204,13 @@ def build_qualitative_catalog() -> list[MetricDefinition]:
                              Description=f'News-based score for {covers}, from the latest scoring date. {_SCALE}',
                              Aliases=[a for a in dict.fromkeys(aliases) if a.casefold() != name.casefold()],
                              Category=MetricCategory.QUALITATIVE)
-            for column, _, name, covers, aliases in QUALITATIVE_METRICS]
+            for column, _, name, covers, aliases in QUALITATIVE_METRICS] + [
+        MetricDefinition(MetricId=column, MetricName=name, ColumnName=column, Unit=COLOUR,
+                         Description=f'6-month news outlook for {covers}: green (positive), yellow (neutral) or red (negative). '
+                                     'Filter with = or != and one of these colours.',
+                         Aliases=[a for a in dict.fromkeys(aliases) if a.casefold() != name.casefold()],
+                         Category=MetricCategory.QUALITATIVE, SupportedColours=list(OutlookColour))
+        for column, _, name, covers, aliases in QUALITATIVE_OUTLOOKS]
 
 
 FUNDAMENTAL_CATALOG = build_catalog()

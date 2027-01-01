@@ -5,7 +5,7 @@ from enum import Enum
 from typing import Annotated, Literal
 from urllib.parse import urlencode
 from uuid import uuid4
-from pydantic import BaseModel, ConfigDict, Field, computed_field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, computed_field, field_validator, model_validator
 
 
 def new_id():
@@ -56,6 +56,18 @@ class ComparisonCriteria(str, Enum):
     EQUAL = '='
     NOT_EQUAL = '!='
     BETWEEN = 'BETWEEN'
+
+
+class OutlookColour(str, Enum):
+    """6-month news outlook colour of a qualitative pillar (bedrock_pillar_scores_tabular_iceberg)."""
+    GREEN = 'green'     # positive
+    YELLOW = 'yellow'   # neutral
+    RED = 'red'         # negative
+
+
+# Words users (or the model) may use for a colour.
+OUTLOOK_COLOUR_WORDS = {'green': 'green', 'positive': 'green', 'yellow': 'yellow', 'neutral': 'yellow',
+                        'red': 'red', 'negative': 'red'}
 
 
 class LogicalOperator(str, Enum):
@@ -141,6 +153,7 @@ class MetricDefinition(SchemaModel):
     DefaultTimePeriod: TimePeriod | None = None
     Availability: MetricAvailability = MetricAvailability.AVAILABLE
     Category: MetricCategory = MetricCategory.FUNDAMENTAL
+    SupportedColours: list[OutlookColour] = Field(default_factory=list)  # set for colour metrics; empty for numeric ones
 
 
 class RankingDefinition(SchemaModel):
@@ -220,13 +233,32 @@ class SectorSearchFinding(SchemaModel):
     SectorIds: list[str] = Field(default_factory=list)
 
 
-class MetricSearchFinding(NumericThreshold):
+class MetricSearchFinding(SchemaModel):
     Type: Literal['Metric'] = 'Metric'
     MetricId: str
     MetricName: str
     ColumnName: str
     Unit: str
     Period: TimePeriod | None = None
+    Criteria: ComparisonCriteria
+    Threshold: float | OutlookColour      # a colour only for colour metrics (SupportedColours)
+    UpperThreshold: float | None = None
+
+    @field_validator('Threshold', mode='before')
+    @classmethod
+    def colour_word(cls, value):
+        if isinstance(value, str) and value.strip().casefold() in OUTLOOK_COLOUR_WORDS:
+            return OUTLOOK_COLOUR_WORDS[value.strip().casefold()]   # 'positive' -> 'green', ...
+        return value
+
+    @model_validator(mode='after')
+    def validate_metric_threshold(self):
+        if isinstance(self.Threshold, OutlookColour):
+            if self.Criteria not in (ComparisonCriteria.EQUAL, ComparisonCriteria.NOT_EQUAL) or self.UpperThreshold is not None:
+                raise ValueError('A colour requires equality or inequality without UpperThreshold.')
+        else:
+            NumericThreshold(Criteria=self.Criteria, Threshold=self.Threshold, UpperThreshold=self.UpperThreshold)
+        return self
 
 
 class InstrumentSearchFinding(SchemaModel):

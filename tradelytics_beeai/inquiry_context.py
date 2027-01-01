@@ -12,7 +12,7 @@ from dataclasses import dataclass
 
 from schemas import (
     BeeAICoordinatorOutput, ComparisonCriteria, ErrorCode, ErrorFinding, FindingType, MetricAvailability, MetricCategory,
-    MetricFinding, MetricSearchFinding,
+    MetricDefinition, MetricFinding, MetricSearchFinding, OUTLOOK_COLOUR_WORDS,
     PortfolioType, RankingOutlook, RankingSearchFinding, RankingType, SectorSearchFinding, TradelyticsReferenceData,
 )
 
@@ -146,13 +146,23 @@ def named_outlook(text: str) -> RankingOutlook | None:
     return found[0] if len(found) == 1 else None
 
 
+# The qualitative pillar "Reputation & Sentiment" contains a ranking word ("sentiment") but names a metric.
+PILLAR_NAME_PATTERN = re.compile(r'\breputation\s*(?:&|and)\s*sentiment\b', re.I)
+
+
+def ranking_text(text: str) -> str:
+    """The inquiry without pillar names, for finding ranking words."""
+    return PILLAR_NAME_PATTERN.sub(' ', text)
+
+
 def named_ranking(text: str) -> RankingType | None:
     """The one ranking type the inquiry names (Fundamental, Technical or Qualitative), or None."""
-    found = [ranking for ranking, pattern in RANKING_PATTERNS if pattern.search(text)]
+    found = named_rankings(text)
     return found[0] if len(found) == 1 else None
 
 
 def named_rankings(text: str) -> list[RankingType]:
+    text = ranking_text(text)
     return [ranking for ranking, pattern in RANKING_PATTERNS if pattern.search(text)]
 
 
@@ -253,6 +263,7 @@ def apply_outlook(text: str, analysis: BeeAICoordinatorOutput) -> None:
     """Apply the ranking filters stated in the inquiry: outlook labels tied to ranking words, star ratings,
     or one label with at most one ranking named (Fundamental by default). They replace the model's ranking
     findings for the same ranking; findings for other rankings are kept."""
+    text = ranking_text(text)
     stated: dict[RankingType, RankingSearchFinding] = {}
     for ranking, outlook in named_outlooks(text).items():
         stated[ranking] = RankingSearchFinding(Ranking=ranking, ColumnName=f'{ranking.value}Outlook',
@@ -368,8 +379,46 @@ def mentioned_sectors(text: str, ref: TradelyticsReferenceData) -> list[str]:
     return found
 
 
+COLOUR_WORD = r'green|yellow|red|positive|neutral|negative'
+
+
+def colour_filters(text: str, ref: TradelyticsReferenceData) -> dict[str, MetricSearchFinding]:
+    """Outlook colour filters stated in the inquiry, by metric id: "Governance outlook is green",
+    "red Overall Outlook", "Regulatory & Legal Outlook not red". A metric given two colours is left out."""
+    names = {}
+    for metric in ref.AvailableMetrics:
+        if metric.SupportedColours and metric.Availability == MetricAvailability.AVAILABLE:
+            for name in [metric.MetricName, *metric.Aliases]:
+                names[name.casefold()] = metric
+    if not names:
+        return {}
+    def pattern_of(name):  # "Governance & Integrity Outlook" also matches "governance and integrity outlook"
+        return r'\s+'.join(r'(?:&|and)' if word == '&' else re.escape(word) for word in name.split())
+    alternatives = '|'.join(pattern_of(n) for n in sorted(names, key=len, reverse=True))
+    after = re.compile(rf'\b(?P<name>{alternatives})\s*(?:is|of|:|=|as|should\s+be)?\s*(?P<neg>not\s+)?(?P<colour>{COLOUR_WORD})\b', re.I)
+    before = re.compile(rf'\b(?P<colour>{COLOUR_WORD})\s+(?P<name>{alternatives})\b', re.I)
+    found: dict[str, set[tuple]] = {}
+    metrics: dict[str, MetricDefinition] = {}
+    for regex in (after, before):
+        for match in regex.finditer(text):
+            metric = names[re.sub(r'\s+', ' ', re.sub(r'\s+and\s+', ' & ', match.group('name'))).casefold()]
+            criteria = ComparisonCriteria.NOT_EQUAL if (match.groupdict().get('neg')) else ComparisonCriteria.EQUAL
+            found.setdefault(metric.MetricId, set()).add((criteria, match.group('colour').casefold()))
+            metrics[metric.MetricId] = metric
+    return {metric_id: MetricSearchFinding(MetricId=metric_id, MetricName=metrics[metric_id].MetricName,
+                                           ColumnName=metrics[metric_id].ColumnName, Unit=metrics[metric_id].Unit,
+                                           Criteria=criteria, Threshold=colour)
+            for metric_id, values in found.items() if len({(c, OUTLOOK_COLOUR_WORDS[w]) for c, w in values}) == 1
+            for criteria, colour in [next(iter(values))]}
+
+
 def reconcile_inquiry_filters(text: str, analysis: BeeAICoordinatorOutput, ref: TradelyticsReferenceData) -> None:
     """Keep every sector and metric stated in the inquiry, including more than one metric."""
+    # Outlook colours stated in the inquiry replace the model's filters on the same outlook.
+    colours = colour_filters(text, ref)
+    if colours:
+        analysis.SearchFindings = [f for f in analysis.SearchFindings
+                                   if not (isinstance(f, MetricSearchFinding) and f.MetricId in colours)] + list(colours.values())
     sectors = mentioned_sectors(text, ref)
     if sectors:
         existing = next((finding for finding in analysis.SearchFindings if isinstance(finding, SectorSearchFinding)), None)

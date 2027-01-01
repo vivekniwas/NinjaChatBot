@@ -250,14 +250,15 @@ def test_search_sql_runs_correctly_on_sample_data(athena, monkeypatch):
     # Qualitative metrics: one row per instrument in bedrock_pillar_scores_tabular_iceberg (p1-p5 and the weighted
     # score). The latest asof_date is used, then the latest run (created_at) if a date was scored twice.
     con.execute('CREATE TABLE bedrock_pillar_scores_tabular_iceberg (symbol VARCHAR, asof_date DATE, p1score DOUBLE, p2score DOUBLE, '
-                'p3score DOUBLE, p4score DOUBLE, p5score DOUBLE, created_at DATE, weightedscore DECIMAL(10, 4))')
+                'p3score DOUBLE, p4score DOUBLE, p5score DOUBLE, created_at DATE, weightedscore DECIMAL(10, 4), '
+                'p5outlook_6m VARCHAR, overalloutlook_6m VARCHAR)')
     d1, d2 = today - timedelta(days=20), today - timedelta(days=10)
-    scores = [('AAA', d1, 2.0, 3.0, 3.0, 3.0, 4.0, d1, 3.0),                 # older date: not used
-              ('AAA', d2, 4.0, 3.0, 3.0, 3.0, 2.0, d2, 3.1),                 # same date scored twice: the later run wins
-              ('AAA', d2, 5.0, 3.0, 3.0, 3.0, 2.0, today, 3.2),
-              ('EEE', d2, 3.0, 3.0, 3.0, 3.0, 5.0, d2, 3.4),                 # an ETF with scores
-              ('FFF', d2, 3.0, 3.0, 3.0, 3.0, 4.15789473684, d2, 3.5)]      # rounded to 4 decimals: 4.1579
-    con.executemany('INSERT INTO bedrock_pillar_scores_tabular_iceberg VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)', scores)
+    scores = [('AAA', d1, 2.0, 3.0, 3.0, 3.0, 4.0, d1, 3.0, 'green', 'green'),   # older date: not used
+              ('AAA', d2, 4.0, 3.0, 3.0, 3.0, 2.0, d2, 3.1, 'red', 'yellow'),    # same date scored twice: the later run wins
+              ('AAA', d2, 5.0, 3.0, 3.0, 3.0, 2.0, today, 3.2, 'red', 'yellow'),
+              ('EEE', d2, 3.0, 3.0, 3.0, 3.0, 5.0, d2, 3.4, 'green', 'yellow'),  # an ETF with scores
+              ('FFF', d2, 3.0, 3.0, 3.0, 3.0, 4.15789473684, d2, 3.5, ' Green ', 'green')]  # rounded: 4.1579; colour trimmed
+    con.executemany('INSERT INTO bedrock_pillar_scores_tabular_iceberg VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)', scores)
     # DDD (ETF) has no scores, so it is left out: qualitative filters apply to ETFs like technical ones.
     governance = tech_search([metric_finding('GovernanceIntegrity', '>=', 3)])
     assert [(r.Instrument, r.MetricValues['Governance & Integrity Score']) for r in governance] == [('EEE', 5.0), ('FFF', 4.1579)]
@@ -266,3 +267,11 @@ def test_search_sql_runs_correctly_on_sample_data(athena, monkeypatch):
         ('AAA', {'Competitive & Strategy Score': 5.0, 'Governance & Integrity Score': 2.0})]
     overall = tech_search([metric_finding('OverallQualitativeScore', '>', 3.3)])
     assert [(r.Instrument, r.MetricValues['Overall Qualitative Score']) for r in overall] == [('EEE', 3.4), ('FFF', 3.5)]
+
+    # Outlook colours: = or != a colour, read from the latest row, compared in lower case.
+    green = tech_search([metric_finding('GovernanceIntegrityOutlook', '=', 'green')])
+    assert [(r.Instrument, r.MetricValues['Governance & Integrity Outlook']) for r in green] == [('EEE', 'green'), ('FFF', 'green')]
+    not_yellow = tech_search([metric_finding('OverallQualitativeOutlook', '!=', 'yellow')])
+    assert [r.Instrument for r in not_yellow] == ['FFF']            # AAA's latest is yellow; DDD has no row
+    negative = tech_search([metric_finding('GovernanceIntegrityOutlook', '=', 'negative')])   # a word for red
+    assert [r.Instrument for r in negative] == ['AAA']
